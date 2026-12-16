@@ -176,7 +176,7 @@ def choose(a):
         c = F["cols"]
         edge = float(c["edge_touch"][row]) if row is not None and "edge_touch" in c else 0.0
         focus = float(c["focus"][row]) if row is not None and "focus" in c else float("nan")
-        if edge > 0:
+        if edge > 0 and not a.include_cut:
             continue                                   # cut off at the edge: not snow-like
         L = float(c["len"][row]) if row is not None and "len" in c else float("nan")
         if math.isfinite(L) and a.to_scale and L / F["pixel_um"] * a.zoom < a.min_size:
@@ -412,6 +412,10 @@ def wrap(d, txt, f, width):
         for p in parts:                                # a small gap ("") between the parts
             out += ([""] if out else []) + wrap(d, p, f, width)
         return out
+    if d.textlength(txt, font=f) > width:            # too long: break between sentences first
+        sent = [x for x in re.split(r"(?<=[.!?])\s+", txt) if x]
+        if len(sent) > 1 and all(d.textlength(x, font=f) <= width for x in sent):
+            return sent
     words = txt.split()
     for n in range(1, len(words) + 1):
         per = math.ceil(len(txt) / n)
@@ -428,6 +432,75 @@ def wrap(d, txt, f, width):
 
 
 DULL = "droplet,sphere,liquidice,irregular,fragment"
+def santa_hat(w):
+    """A Santa hat, w pixels across the brim, drawn 4x larger and shrunk for smooth edges.
+    Returns (RGBA image, brim centre x, brim bottom y) in the image's pixels."""
+    k = 4
+    W_, H_ = int(w * 1.45 * k), int(w * 1.15 * k)      # room on the right for the pom-pom
+    im = Image.new("RGBA", (W_, H_), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    bw, bh = w * k, w * 0.26 * k                        # brim
+    bx0, by1 = 0.12 * w * k, H_ - 1
+    by0 = by1 - bh
+    # the red cone, its tip flopping over to the right
+    tip = (bx0 + bw * 1.08, by0 - w * 0.62 * k)
+    cone = [(bx0 + bw * 0.06, by0 + bh * 0.4), (bx0 + bw * 0.30, by0 - w * 0.55 * k),
+            (bx0 + bw * 0.62, by0 - w * 0.78 * k), tip, (bx0 + bw * 0.80, by0 - w * 0.30 * k),
+            (bx0 + bw * 0.94, by0 + bh * 0.4)]
+    d.polygon(cone, fill=(196, 24, 38, 255))
+    d.polygon([(bx0 + bw * 0.55, by0 - w * 0.70 * k), tip, (bx0 + bw * 0.80, by0 - w * 0.30 * k),
+               (bx0 + bw * 0.70, by0)], fill=(150, 14, 28, 255))           # shading on the fold
+    # white fur brim and pom-pom
+    r_ = bh / 2
+    d.rounded_rectangle([bx0, by0, bx0 + bw, by1], radius=r_, fill=(246, 246, 250, 255))
+    pr = w * 0.15 * k
+    d.ellipse([tip[0] - pr, tip[1] - pr, tip[0] + pr, tip[1] + pr], fill=(250, 250, 252, 255))
+    im = im.resize((W_ // k, H_ // k), Image.LANCZOS)
+    return im, (bx0 + bw / 2) / k, by1 / k
+
+
+def put_hat(im):
+    """The crystal image with a Santa hat on its top, a little tilted, and room for it."""
+    al = np.asarray(im.getchannel("A"))
+    ys, xs = np.nonzero(al > 100)
+    if not len(ys):
+        return im
+    top = ys.min()
+    band = xs[ys < top + max(3, int(0.12 * (ys.max() - top)))]   # the crystal's top edge
+    cx = float(np.median(band))
+    width = (xs.max() - xs.min())
+    hat, hx, hy = santa_hat(max(18, int(0.55 * width)))
+    hat = hat.rotate(-12, resample=Image.BICUBIC, expand=True)  # jaunty angle
+    ox, oy = int(cx - hat.size[0] * 0.43), int(top - hat.size[1] * 0.80)
+    px0, py0 = min(0, ox), min(0, oy)
+    canvas = Image.new("RGBA", (max(im.size[0], ox + hat.size[0]) - px0, max(im.size[1], oy + hat.size[1]) - py0),
+                       (0, 0, 0, 0))
+    canvas.alpha_composite(im, (-px0, -py0))
+    canvas.alpha_composite(hat, (ox - px0, oy - py0))
+    # keep the crystal at the centre of the picture, so it turns about itself
+    cxi, cyi = -px0 + im.size[0] / 2, -py0 + im.size[1] / 2
+    half_w = max(cxi, canvas.size[0] - cxi)
+    half_h = max(cyi, canvas.size[1] - cyi)
+    out = Image.new("RGBA", (int(2 * half_w), int(2 * half_h)), (0, 0, 0, 0))
+    out.alpha_composite(canvas, (int(half_w - cxi), int(half_h - cyi)))
+    out.info["hat"] = True
+    return out
+
+
+class Deck:
+    """Hands out the crystal pictures in a shuffled order, each once; only when all have been
+    used does it start again (and says so at the end)."""
+    def __init__(self, items):
+        self.items, self.left, self.rounds = list(items), [], 0
+
+    def draw(self, r):
+        if not self.left:
+            self.left = self.items[:]
+            r.shuffle(self.left)
+            self.rounds += 1
+        return self.left.pop()
+
+
 GAP = 8          # screen pixels kept clear between crystals
 
 
@@ -465,6 +538,8 @@ class Flake:
         self.ang0 = r.uniform(0, 360)
         self.tilt = r.uniform(6, 16) * a.flutter             # rocking, degrees
         self.spin = r.uniform(-8, 8) * a.flutter_rate        # slow turning, degrees / s
+        if self.im.info.get("hat"):                          # hats stay on top: rock, don't turn
+            self.ang0, self.spin, self.tilt = r.uniform(-8, 8), 0.0, r.uniform(5, 10) * a.flutter
         self.drift = W * r.uniform(-0.008, 0.008)            # light, varying air: no overall breeze one way
         self.age = 0.0
         # somewhere clear of the others (it waits higher up, out of sight, if there's no room)
@@ -535,6 +610,12 @@ def main():
     ap.add_argument("--max-enlarge", type=float, default=1.0,
                     help="never draw a crystal bigger than this many screen pixels per picture pixel "
                          "(at 1080p; default 1, so none look blocky)")
+    ap.add_argument("--sizes", choices=["random", "ordered"], default="random",
+                    help="random: each crystal a random size in --size-range (default); ordered: the "
+                         "biggest crystals get the biggest sizes, the smallest the smallest")
+    ap.add_argument("--include-cut", action="store_true",
+                    help="also use crystals that touch the edge of the CPI picture (left out by default, "
+                         "which drops many of the largest)")
     ap.add_argument("--to-scale", action="store_true",
                     help="instead, show every crystal at one true scale (--zoom), with a scale bar")
     ap.add_argument("--zoom", type=float, default=3.0,
@@ -543,7 +624,9 @@ def main():
                     help="night: glowing ice on a night sky (default); day: the pictures as imaged, on a "
                          "pale sky matched to their background")
     ap.add_argument("--no-scale-bar", action="store_true")
-    ap.add_argument("--count", type=int, default=250)
+    ap.add_argument("--count", type=int, default=600,
+                    help="different crystal pictures to choose (default 600); each is shown once, and "
+                         "only reused if the video needs more crystals than this")
     ap.add_argument("--classes", help="only these classes (comma-separated ids)")
     ap.add_argument("--exclude", default=DULL,
                     help=f"classes to leave out (default {DULL}: little detail to see); --exclude '' keeps them")
@@ -558,6 +641,18 @@ def main():
     ap.add_argument("--flutter", type=float, default=1.0, help="how far crystals sway and rock (default 1)")
     ap.add_argument("--flutter-rate", type=float, default=1.0,
                     help="how quickly they sway, rock and turn (default 1; 0.5 is half as fast)")
+    ap.add_argument("--text-y", type=float, default=0.40,
+                    help="where the title starts, as a fraction of the height from the top (default 0.40; "
+                         "0.60 for lower down, clear of Instagram's caption at the bottom of a Reel)")
+    ap.add_argument("--hats", type=int, default=0,
+                    help="give this many crystals a Santa hat (default 0), more and more often after the first; "
+                         "they stay upright and rock gently")
+    ap.add_argument("--hats-after", type=float,
+                    help="hats only on crystals that set off after this many seconds (default: once the "
+                         "words have gone with --text-seconds, else 30%% of the way through)")
+    ap.add_argument("--text-seconds", type=float,
+                    help="show the title and subtitle only for the first this many seconds (they fade in "
+                         "straight away and fade out by then); default: the whole video")
     ap.add_argument("--title", default="")
     ap.add_argument("--subtitle", default="")
     ap.add_argument("--no-lights", action="store_true")
@@ -604,8 +699,22 @@ def main():
     if too_big or too_small:
         print(f"left out {too_big} crystals too big for the screen and {too_small} too small to see at --zoom {a.zoom}")
 
+    hats_after = a.hats_after if a.hats_after is not None else (a.text_seconds or 0.3 * a.seconds)
+    hats = {"left": a.hats, "n": 0, "t": 0.0, "next": 1, "gap": 6}
+
     def render(base, k):
         im = base.resize((max(2, round(base.size[0] * k)), max(2, round(base.size[1] * k))), Image.LANCZOS)
+        if hats["t"] >= hats_after:                   # only crystals that set off after --hats-after
+            hats["n"] += 1
+        if hats["left"] > 0 and hats["n"] == hats["next"]:
+            # a crystal in a Santa hat, then more and more often: 6 crystals apart, then 5, 4 ... 1
+            hats["next"] += hats["gap"]
+            hats["gap"] = max(1, hats["gap"] - 1)
+            hats["left"] -= 1
+            im = put_hat(im)
+            info = dict(im.info)
+        else:
+            info = {}
         if a.style == "night":                          # a faint cold halo
             pad = max(3, int(0.06 * max(im.size)))
             hl = Image.new("L", (im.size[0] + 2 * pad, im.size[1] + 2 * pad), 0)
@@ -615,11 +724,13 @@ def main():
             big.putalpha(hl)
             big.alpha_composite(im, (pad, pad))
             im = big
+        im.info.update(info)
         return im, reach(im)
 
     if a.to_scale:
         fixed = [render(b, s_um * px) for b, px in bases]
-        sprites = lambda r: r.choice(fixed)
+        deck_f = Deck(fixed)
+        sprites = lambda r: deck_f.draw(r)
         mean_r = float(np.mean([rr for _, rr in fixed]))
     else:
         # never enlarge a picture beyond --max-enlarge (1 = its own pixels, at 1080p), so
@@ -632,9 +743,18 @@ def main():
             sys.exit("All the chosen pictures are too small for --size-range; lower its first number")
         bases[:] = usable
 
+        deck_b = Deck(bases)
+
+        dims = np.log([max(b[0].size) for b in bases])
+        dlo, dhi = float(dims.min()), float(dims.max())
+
         def sprites(r):
-            b, _ = r.choice(bases)
-            size = math.exp(r.uniform(math.log(lo_px), math.log(hi_px)))
+            b, _ = deck_b.draw(r)
+            if a.sizes == "ordered":                    # bigger pictures drawn bigger, a little jitter
+                t = (math.log(max(b.size)) - dlo) / max(dhi - dlo, 1e-6)
+                size = lo_px * (hi_px / lo_px) ** t * r.uniform(0.92, 1.08)
+            else:
+                size = math.exp(r.uniform(math.log(lo_px), math.log(hi_px)))
             size = min(size, max(b.size) * up)
             return render(b, size / max(b.size))
         mean_r = 0.62 * math.sqrt(lo_px * hi_px)
@@ -688,6 +808,7 @@ def main():
     plan = []
     for k in range(settle + nframes):
         t = k * dt
+        hats["t"] = t
         for fl in flakes:
             fl.step(t, dt)
         for fl in flakes:
@@ -701,6 +822,14 @@ def main():
         if k >= settle:
             plan.append((t, [(sid(fl.im), fl.x, fl.y, fl.ang) for fl in flakes],
                          [(p_[0] + W * 0.004 * math.sin(0.5 * t + p_[3]), p_[1], p_[2]) for p_ in dust]))
+
+    deck = locals().get("deck_b") or locals().get("deck_f")
+    used = len(reg)
+    if deck and deck.rounds > 1:
+        print(f"note: the video needed {used} crystals but only {len(deck.items)} pictures were available, "
+              f"so some appear more than once (a shorter video, lower --density or more classes avoids this)")
+    else:
+        print(f"{used} crystals, every one a different picture")
 
     # --- 2. things drawn the same way many times, made once --------------------------------
     star_small = star_dot.resize((5, 5))
@@ -719,7 +848,7 @@ def main():
     if a.title or a.subtitle:
         lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         d = ImageDraw.Draw(lay)
-        y = H * 0.40
+        y = H * a.text_y
         night = a.style == "night"
         tc, sc = ((255, 244, 220), (215, 232, 255)) if night else ((165, 20, 35), (20, 60, 40))
         shadow = (0, 0, 20) if night else (255, 255, 255)
@@ -752,7 +881,10 @@ def main():
     def text_at(t):
         if text_full is None:
             return None
-        fade = min(1.0, max(0.0, (t - 1.5) / 2.0)) * min(1.0, max(0.0, (a.seconds - t - 0.5) / 2.0))
+        if a.text_seconds:                             # in quickly, gone by --text-seconds
+            fade = min(1.0, max(0.0, (t - 0.3) / 1.0)) * min(1.0, max(0.0, (a.text_seconds - t) / 1.5))
+        else:                                          # there for the whole video
+            fade = min(1.0, max(0.0, (t - 1.5) / 2.0)) * min(1.0, max(0.0, (a.seconds - t - 0.5) / 2.0))
         q = round(fade * 24)
         if q <= 0:
             return None
