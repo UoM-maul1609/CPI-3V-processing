@@ -83,7 +83,8 @@ try:
     from .data import (FilterSpec, CPI_DISPLAY, particle_key, ParticleCatalog, ParticleRecord, ParticleStore, PositionLog, stage_burst_check,
                        datetime_to_matlab_datenum, matlab_datenum_to_datetime, _scan_via_subprocess,
                        scan_files_parallel, default_scan_workers, SCAN_WORKERS_ENV,
-                       STATUS_CODES, FAST_PATHS)
+                       STATUS_CODES, FAST_PATHS, append_flag_journal, clear_flag_journal,
+                       consolidate_flags_file)
 except ImportError:  # Support ``python gui.py`` from this directory.
     from plot_utils import data_limits, median_trace, trace_extremum
     from selection_state import (apply_box, normalise_sets, make_saved_set, exclusive_batch_ids,
@@ -105,7 +106,8 @@ except ImportError:  # Support ``python gui.py`` from this directory.
     from data import (FilterSpec, CPI_DISPLAY, particle_key, ParticleCatalog, ParticleRecord, ParticleStore, PositionLog, stage_burst_check,
                       datetime_to_matlab_datenum, matlab_datenum_to_datetime, _scan_via_subprocess,
                        scan_files_parallel, default_scan_workers, SCAN_WORKERS_ENV,
-                       STATUS_CODES, FAST_PATHS)
+                       STATUS_CODES, FAST_PATHS, append_flag_journal, clear_flag_journal,
+                       consolidate_flags_file)
 
 
 # ----------------------------------------------------------------------------
@@ -4038,9 +4040,28 @@ class CalibrationWindow(QMainWindow):
             if self._session_of is None or len(self._session_of) != len(records):
                 labels = session_labels([r.time_matlab for r in records])
                 self._session_of = {r.particle_id: int(s) for r, s in zip(records, labels)}
+                self._session_arr = ((self.catalog._records_key() if self.catalog else None),
+                                     np.asarray([int(s) for s in labels], dtype=np.int64))
             groups = []
             by_id = self.catalog._by_id if self.catalog else {}
-            for name, entry in self.saved_sets.items():
+            index = self.catalog.index_of() if self._fast_ok() else None
+            stored = getattr(self, "_session_arr", None)
+            session_arr = stored[1] if stored is not None and index is not None \
+                and stored[0] == self.catalog._records_key() else None
+            if session_arr is None or len(session_arr) != len(records) or len(self._session_of) != len(records):
+                index = None
+            if index is not None:
+                all_x, all_y = self.catalog.image_xy()
+            for name, entry in self.saved_sets.items() if index is not None else ():
+                ref = validate_reference(entry.get("best_focus"))
+                members = [index[p] for p in entry.get("particle_ids", ()) if p in index]
+                if ref is None or not members:
+                    continue
+                sessions = session_arr[members].tolist()
+                groups.append(dict(name=name, reference=ref, session=max(set(sessions), key=sessions.count),
+                                   cx=float(np.nanmedian(all_x[members])),
+                                   cy=float(np.nanmedian(all_y[members]))))
+            for name, entry in self.saved_sets.items() if index is None else ():
                 ref = validate_reference(entry.get("best_focus"))
                 members = [by_id[p] for p in entry.get("particle_ids", ()) if p in by_id]
                 if ref is None or not members:
@@ -6365,25 +6386,56 @@ class CalibrationWindow(QMainWindow):
                 if name:
                     self._select_batch_row(name)
 
-    def _refresh_saved_sets(self):
-        self._reference_index = build_reference_index(self.saved_sets, self.active_reference_set)
-        self._active_members = set(self.saved_sets.get(self.active_reference_set, {}).get("particle_ids", ()))
-        self._draft_reference_cache = None
+    # The particle -> batch indexes below are rebuilt from the batches as they are when
+    # _refresh_saved_sets() is called, but only when something first reads them: one user
+    # action often refreshes two or three times in a row, and only the last one is needed.
+    def _set_index_attr(key):          # noqa: N805 - helper used in the class body
+        def getter(self):
+            if self.__dict__.get("_set_index_source") is not None:
+                self._build_set_indexes()
+            return self.__dict__[key]
+
+        def setter(self, value):
+            self.__dict__[key] = value
+        return property(getter, setter)
+
+    _reference_index = _set_index_attr("_si_reference_index")
+    _active_members = _set_index_attr("_si_active_members")
+    _own_ref_names = _set_index_attr("_si_own_ref_names")
+    _groups_of = _set_index_attr("_si_groups_of")
+    del _set_index_attr
+
+    def _build_set_indexes(self):
+        entries, active_name = self.__dict__["_set_index_source"]
+        self.__dict__["_set_index_source"] = None
+        named = {name: {"best_focus": focus, "particle_ids": ids} for name, focus, ids in entries}
+        self._reference_index = build_reference_index(named, active_name)
+        self._active_members = set(named.get(active_name, {}).get("particle_ids", ()))
         own = {}
-        for name, entry in sorted(self.saved_sets.items()):
+        for name, entry in sorted(named.items()):
             if entry.get("best_focus"):
                 for pid in entry.get("particle_ids", ()):
                     own.setdefault(pid, name)
-        active = self.saved_sets.get(self.active_reference_set, {})
+        active = named.get(active_name, {})
         if active.get("best_focus"):
             for pid in active.get("particle_ids", ()):
-                own[pid] = self.active_reference_set
+                own[pid] = active_name
         self._own_ref_names = own
         groups_of = {}
-        for name, entry in self.saved_sets.items():
+        for name, entry in named.items():
             for pid in entry.get("particle_ids", ()):
                 groups_of.setdefault(pid, []).append(name)
         self._groups_of = groups_of
+
+    def _refresh_saved_sets(self):
+        # Snapshot what the indexes depend on now (names, X/Z, member lists; member lists
+        # are always replaced, never edited in place); build them on first use.
+        self.__dict__["_set_index_source"] = (
+            [(name, dict(entry["best_focus"]) if isinstance(entry.get("best_focus"), dict)
+              else entry.get("best_focus"), entry.get("particle_ids", ()))
+             for name, entry in self.saved_sets.items()],
+            self.active_reference_set)
+        self._draft_reference_cache = None
         self._steps_cache = None
         self._groups_cache = None
         if getattr(self, "_bulk_depth", 0):
@@ -6666,6 +6718,7 @@ class CalibrationWindow(QMainWindow):
         new_flags = output.with_name(output.stem + "_flags.csv")
         remap_report = None
         if flags.exists():
+            consolidate_flags_file(flags)      # include changes not yet folded into the flags file
             # Re-find every flagged ROI in the new files by its pixels and corners, so the flags
             # survive changes to ROI times or numbering made by the reprocessing.
             from .remap import remap_flags_file
@@ -6944,12 +6997,19 @@ class CalibrationWindow(QMainWindow):
         """Short text + tooltip describing the labels carried by a group's particles."""
         by_id = self.catalog._by_id if self.catalog else {}
         counts, total = {}, 0
-        for pid in spec.get("particle_ids", ()):
-            record = by_id.get(pid)
-            if record is None:
-                continue
-            total += 1
-            counts[record.label or ""] = counts.get(record.label or "", 0) + 1
+        if self._fast_ok():
+            index = self.catalog.index_of()
+            members = [index[p] for p in spec.get("particle_ids", ()) if p in index]
+            labels = self.catalog.flag_arrays()[1]
+            counts = dict(collections.Counter(lab or "" for lab in labels[members].tolist())) if members else {}
+            total = len(members)
+        else:
+            for pid in spec.get("particle_ids", ()):
+                record = by_id.get(pid)
+                if record is None:
+                    continue
+                total += 1
+                counts[record.label or ""] = counts.get(record.label or "", 0) + 1
         if not total:
             return "?", "Particles not loaded"
         named = {k: v for k, v in counts.items() if k}
@@ -8335,6 +8395,7 @@ class CalibrationWindow(QMainWindow):
             self._toast(f"Added labels from the project to your library: {', '.join(added)}")
         apply_label_dimensions(self.catalog.records, self.labels)
         self.catalog.flags_changed()
+        self.catalog.start_journal(self.selection_file)    # the flags file (+ journal) now matches memory
         for key, pair in config.get("filters", {}).items():
             if key in self.filter_fields and len(pair) == 2:
                 self.filter_fields[key][0].setText(pair[0])
@@ -8818,6 +8879,8 @@ class CalibrationWindow(QMainWindow):
                 self._last_match_report = self.catalog.apply_selection_file(self.selection_file)
             apply_label_dimensions(self.catalog.records, self.labels)
             self.catalog.flags_changed()
+            if self.selection_file.exists():
+                self.catalog.start_journal(self.selection_file)
         if self.position_file or self.extra_position_files:
             try:
                 self._apply_stage_positions()
@@ -9107,8 +9170,11 @@ class CalibrationWindow(QMainWindow):
                 self._write_flags()
             return
         self._wait_for_writer()
-        rows = self.catalog.selection_rows(decided_only=True)   # flagged/labelled only: unlisted = unreviewed
         flags_file = self.selection_file
+        journal_rows = self.catalog.journal_rows(flags_file)     # only the particles changed since last save
+        if journal_rows is None:
+            rows = self.catalog.selection_rows(decided_only=True)   # flagged/labelled only: unlisted = unreviewed
+            self.catalog.start_journal(flags_file)
         project_file = None
         config = None
         if project:
@@ -9118,7 +9184,11 @@ class CalibrationWindow(QMainWindow):
 
         def work():
             try:
-                ParticleCatalog.write_selection_rows(flags_file, rows)
+                if journal_rows is None:
+                    ParticleCatalog.write_selection_rows(flags_file, rows)
+                    clear_flag_journal(flags_file)
+                elif journal_rows:
+                    append_flag_journal(flags_file, journal_rows)
                 if config is not None:
                     config["selected_ids"] = compact_ids(config["selected_ids"])
                     config["named_sets"] = compact_project_sets(config["named_sets"])
@@ -9147,6 +9217,8 @@ class CalibrationWindow(QMainWindow):
             self.save_indicator.setText(f"⚠ NOT saved: {message}")
             self.save_indicator.setStyleSheet("color:#c92a2a; font-weight:700; padding: 0 8px;")
             self._pending_flags = self._pending_project = True
+            if self.catalog is not None:
+                self.catalog._journal_full = True      # the files may be behind: rewrite them in full
 
     def _flags_file_has_rows(self) -> bool:
         try:
@@ -9166,6 +9238,8 @@ class CalibrationWindow(QMainWindow):
         if self.catalog and self.selection_file:
             try:
                 self.catalog.save_selection_file(self.selection_file, decided_only=True)
+                clear_flag_journal(self.selection_file)
+                self.catalog.start_journal(self.selection_file)
             except OSError as exc:
                 self.save_indicator.setText(f"⚠ Flags NOT saved: {exc}")
                 self.save_indicator.setStyleSheet("color:#c92a2a; font-weight:700; padding: 0 8px;")

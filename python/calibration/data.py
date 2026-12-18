@@ -797,6 +797,56 @@ def scan_files_parallel(paths: Sequence[Path], workers: Optional[int] = None,
     return results
 
 
+def flags_journal_path(flags_file) -> Path:
+    """'<name>_flags.csv' -> '<name>_flags.changes.csv' (changes since the last full save)."""
+    flags_file = Path(flags_file)
+    return flags_file.with_name(flags_file.stem + ".changes" + flags_file.suffix)
+
+
+def append_flag_journal(flags_file, rows) -> None:
+    journal = flags_journal_path(flags_file)
+    new = not journal.exists() or journal.stat().st_size == 0
+    with open(journal, "a", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        if new:
+            writer.writerow(ParticleCatalog.FLAG_FIELDS)
+        writer.writerows(rows)
+
+
+def clear_flag_journal(flags_file) -> None:
+    """Empty the journal after a full write (truncated, not deleted)."""
+    journal = flags_journal_path(flags_file)
+    if journal.exists():
+        with open(journal, "w", encoding="utf-8", newline="") as handle:
+            csv.writer(handle).writerow(ParticleCatalog.FLAG_FIELDS)
+
+
+def consolidate_flags_file(flags_file) -> None:
+    """Fold a journal into its flags file (later rows win), for tools that read the file directly."""
+    flags_file = Path(flags_file)
+    journal = flags_journal_path(flags_file)
+    if not journal.exists() or not flags_file.exists():
+        return
+    with open(journal, encoding="utf-8", newline="") as handle:
+        changes = list(csv.reader(handle))[1:]
+    if not changes:
+        return
+    latest = {row[0]: row for row in changes}
+    with open(flags_file, encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle)
+        header = next(reader)
+        rows = [latest.pop(row[0], row) for row in reader]
+    rows.extend(latest.values())
+    status = header.index("status") if "status" in header else None
+    label = header.index("label") if "label" in header else None
+    reason = header.index("reject_reason") if "reject_reason" in header else None
+    if status is not None:   # unflagged particles are simply absent from a flagged-only file
+        rows = [r for r in rows if r[status] != "undecided" or (label is not None and r[label])
+                or (reason is not None and r[reason])]
+    ParticleCatalog.write_selection_rows(flags_file, rows)
+    clear_flag_journal(flags_file)
+
+
 class ParticleCatalog:
     def __init__(self, root: os.PathLike, records: Sequence[ParticleRecord]):
         self.root = Path(root).resolve()
@@ -812,6 +862,12 @@ class ParticleCatalog:
     def flags_changed(self, records=None) -> None:
         """Status/label/reason changed.  ``records``: the records that changed, so the cached
         arrays are patched in place instead of rebuilt; None means any record may have changed."""
+        if records is None:
+            self._journal_full = True
+        else:
+            pending = self.__dict__.setdefault("_journal", {})
+            for r in records:
+                pending[r.particle_id] = r
         cached = self.__dict__.get("_flag_cache")
         if records is not None and cached is not None \
                 and cached[0] == (self._records_key(), getattr(self, "_flags_version", 0)):
@@ -831,6 +887,25 @@ class ParticleCatalog:
                 if ok:
                     return
         self._flags_version = getattr(self, "_flags_version", 0) + 1
+
+    # ---- flags journal -----------------------------------------------------------------
+    # Between full saves, only the particles whose flags changed are appended to
+    # "<flags>.changes.csv"; loading applies the flags file and then that journal, so
+    # the result is the same as writing the whole flags file after every action.
+    def start_journal(self, flags_file) -> None:
+        """The flags file now matches these records: journal changes from here on."""
+        self._journal = {}
+        self._journal_full = False
+        self._journal_base = str(flags_file) if flags_file is not None else None
+
+    def journal_rows(self, flags_file):
+        """Rows for the particles changed since the last save, or None if a full write is needed."""
+        if getattr(self, "_journal_full", True) or getattr(self, "_journal_base", None) != str(flags_file) \
+                or not Path(flags_file).exists():
+            return None
+        pending = self.__dict__.get("_journal", {})
+        self._journal = {}
+        return self.selection_rows(records=list(pending.values()))
 
     def records_changed(self) -> None:
         self._records_version = getattr(self, "_records_version", 0) + 1
@@ -978,7 +1053,10 @@ class ParticleCatalog:
         if not path.exists():
             return report
         index = self.key_index()
-        with open(path, "r", encoding="utf-8", newline="") as handle:
+        journal = flags_journal_path(path)
+        sources = [path] + ([journal] if journal.exists() else [])
+        for source in sources:
+          with open(source, "r", encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle)
             for row in reader:
                 report.rows += 1
@@ -1028,14 +1106,16 @@ class ParticleCatalog:
         "actual_length_um", "actual_width_um", "start_x", "end_x", "start_y", "end_y",
     )
 
-    def selection_rows(self, decided_only: bool = False):
+    def selection_rows(self, decided_only: bool = False, records=None):
         """Snapshot of the flags table (plain tuples), cheap enough to take on the UI thread.
 
         The parts of a row that never change in a session (ID, time, ROI corners)
         are built once per particle and cached; only the decision columns are
         read each time.
         """
-        if decided_only and FAST_PATHS and self.records:
+        if records is not None:
+            records = list(records)
+        elif decided_only and FAST_PATHS and self.records:
             codes, _labels, has_label, reasons = self.flag_arrays()
             keep = (codes != 0) | has_label | reasons
             all_records = self.records
