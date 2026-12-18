@@ -80,7 +80,8 @@ try:
     from . import sizing, edge_preview, batch_netcdf, contour_diagnostics
     from .time_windows import window_bounds, make_window, suggest_windows, in_window, overlapping
     from .data import (FilterSpec, CPI_DISPLAY, particle_key, ParticleCatalog, ParticleRecord, ParticleStore, PositionLog, stage_burst_check,
-                       datetime_to_matlab_datenum, matlab_datenum_to_datetime, _scan_via_subprocess)
+                       datetime_to_matlab_datenum, matlab_datenum_to_datetime, _scan_via_subprocess,
+                       scan_files_parallel, default_scan_workers, SCAN_WORKERS_ENV)
 except ImportError:  # Support ``python gui.py`` from this directory.
     from plot_utils import data_limits, median_trace, trace_extremum
     from selection_state import (apply_box, normalise_sets, make_saved_set, exclusive_batch_ids,
@@ -100,7 +101,8 @@ except ImportError:  # Support ``python gui.py`` from this directory.
     import contour_diagnostics
     from time_windows import window_bounds, make_window, suggest_windows, in_window, overlapping
     from data import (FilterSpec, CPI_DISPLAY, particle_key, ParticleCatalog, ParticleRecord, ParticleStore, PositionLog, stage_burst_check,
-                      datetime_to_matlab_datenum, matlab_datenum_to_datetime, _scan_via_subprocess)
+                      datetime_to_matlab_datenum, matlab_datenum_to_datetime, _scan_via_subprocess,
+                       scan_files_parallel, default_scan_workers, SCAN_WORKERS_ENV)
 
 
 # ----------------------------------------------------------------------------
@@ -3610,7 +3612,8 @@ class CalibrationWindow(QMainWindow):
                                  ("Accept selection", self.accept_selection, None),
                                  ("Reject selection", self.reject_selection, None),
                                  ("Unflag selection", self.unflag_selection, None),
-                                 ("Change label of selection…", self.relabel_selection_dialog, "L")):
+                                 ("Change label of selection…", self.relabel_selection_dialog, "L"),
+                                 ("Renumber batches in creation order", self.renumber_batches, None)):
             action = QAction(text, self)
             action.triggered.connect(slot)
             if keys:
@@ -5321,6 +5324,25 @@ class CalibrationWindow(QMainWindow):
         self._refresh_saved_sets()
         self.save_project_if_open()
 
+    def renumber_batches(self):
+        """Edit → Renumber batches: name review batches 1, 2, 3... in the order they were made."""
+        mapping = renumbered_batch_names(self.saved_sets)
+        if not mapping:
+            self._toast("Batches are already numbered consecutively in creation order.")
+            return
+        self._push_undo("Renumber batches", sets=True)
+        renamed = {mapping.get(name, name): entry for name, entry in self.saved_sets.items()}
+        self.saved_sets = dict(sorted(renamed.items(), key=lambda item: (item[1] or {}).get("created_utc") or ""))
+        for attr in ("active_reference_set", "_last_batch_name", "_select_batch_after"):
+            value = getattr(self, attr, None)
+            if value in mapping:
+                setattr(self, attr, mapping[value])
+        self._refresh_saved_sets()
+        if self.project_file is not None:
+            self.save_project()          # full save, so the position tables carry the new batch names
+        self._toast(f"Renumbered {len(mapping)} batch(es) in creation order"
+                    + (" and saved the project." if self.project_file is not None else ".") + " Ctrl+Z undoes it.", 6000)
+
     def _clear_selection_flags(self):
         self.unflag_selection()
 
@@ -6729,6 +6751,7 @@ class CalibrationWindow(QMainWindow):
         """Add one project's data and decisions to the current (merged) project."""
         config = expand_project_config(json.loads(path.read_text(encoding="utf-8")))
         base, stem, notes = path.parent, path.stem, []
+        to_load = []
         for location in config.get("sources", []):
             source = Path(location)
             if not source.is_absolute():
@@ -6739,9 +6762,10 @@ class CalibrationWindow(QMainWindow):
                 continue
             seen_sources[str(source)] = stem
             if source.is_file():
-                self.import_file(source, refresh=False)
+                to_load.append(source)
             else:
                 notes.append(f"{stem}: data file not found: {source}")
+        self.import_files(to_load, refresh=False)
         flags = base / config.get("flags_file", stem + "_flags.csv")
         report = self.catalog.apply_selection_file(flags)
         keys = config.get("particle_keys", {})
@@ -8161,14 +8185,16 @@ class CalibrationWindow(QMainWindow):
         self.selection_file = self.project_file.with_name(config.get("flags_file", self.project_file.stem + "_flags.csv"))
         missing, previous_errors = [], self._import_errors
         self._import_errors = []
+        to_load = []
         for location in config.get("sources", []):
             source = Path(location)
             if not source.is_absolute():
                 source = (self.project_file.parent / source).resolve()
             if source.is_file():
-                self.import_file(source, refresh=False)
+                to_load.append(source)
             else:
                 missing.append(str(source))
+        self.import_files(to_load, refresh=False)
         problems, self._import_errors = self._import_errors, previous_errors
         loaded_now = set(self.sources)
         for location in config.get("sources", []):
@@ -8508,8 +8534,7 @@ class CalibrationWindow(QMainWindow):
     def choose_files(self) -> None:
         names, _ = QFileDialog.getOpenFileNames(self, "Add processed MAT files", "", "MAT files (*.mat)")
         self._import_errors = []
-        for filename in names:
-            self.import_file(Path(filename), refresh=False)
+        self.import_files([Path(filename) for filename in names], refresh=False)
         self._report_import_errors()
         if names:
             self._view_locked = {"camera": False, "metric": False}
@@ -8618,34 +8643,58 @@ class CalibrationWindow(QMainWindow):
         return True
 
     def import_file(self, file: Path, refresh: bool = True) -> None:
-        path = Path(file).resolve()
-        if self.catalog is None:
-            self._maybe_use_shared_reference_library(path)
-        if str(path) in self.sources or path.name in ("timeseries.mat", "full_backgrounds.mat"):
+        self.import_files([file], refresh=refresh)
+
+    def import_files(self, files, refresh: bool = True) -> None:
+        """Add MAT files to the dataset, scanning several at once (see default_scan_workers).
+
+        The particle list is sorted, flags re-applied and stage positions attached once for
+        the whole batch, instead of once per file.
+        """
+        paths = []
+        for file in files:
+            path = Path(file).resolve()
+            if (str(path) in self.sources or path.name in ("timeseries.mat", "full_backgrounds.mat")
+                    or path in paths):
+                continue
+            paths.append(path)
+        if not paths:
             return
         if self.catalog is None:
-            self.catalog = ParticleCatalog(path.parent, [])
-            self.store = ParticleStore(path.parent)
-        self.statusBar().showMessage(f"Indexing {path.name}…")
+            self._maybe_use_shared_reference_library(paths[0])
+            self.catalog = ParticleCatalog(paths[0].parent, [])
+            self.store = ParticleStore(paths[0].parent)
+        workers = min(default_scan_workers(), len(paths))
+        self.statusBar().showMessage(f"Indexing {len(paths)} file(s), {workers} at a time…")
         QApplication.processEvents()
-        try:
-            records = _scan_via_subprocess(path, path.parent)
-        except Exception as exc:
-            if self._import_errors is not None:
-                self._import_errors.append(f"{path.name}: {exc}")
-            else:
-                QMessageBox.warning(self, "MAT file", f"Unable to scan {path}: {exc}")
+        scanned = scan_files_parallel(
+            paths, workers=workers,
+            progress=lambda done, total: self.statusBar().showMessage(
+                f"Indexing {done}/{total} file(s), {workers} at a time…"),
+            poll=QApplication.processEvents)
+        added = False
+        for path in paths:
+            records = scanned.get(path)
+            if isinstance(records, Exception) or records is None:
+                exc = records if records is not None else RuntimeError("not scanned")
+                if self._import_errors is not None:
+                    self._import_errors.append(f"{path.name}: {exc}")
+                else:
+                    QMessageBox.warning(self, "MAT file", f"Unable to scan {path}: {exc}")
+                continue
+            for rec in records:
+                rec.source_file = str(path)  # absolute file identity across folders
+            self.catalog.records.extend(records)
+            self.sources.append(str(path))
+            added = True
+            if self.selection_file is None:
+                # Without a project, flags are saved next to the first data file and
+                # restored automatically the next time the same files are loaded.
+                self.selection_file = path.parent / "calibration_selection.csv"
+        if not added:
             return
-        for rec in records:
-            rec.source_file = str(path)  # absolute file identity across folders
-        self.catalog.records.extend(records)
         self.catalog.records.sort(key=lambda r: (r.time_matlab, r.source_file, r.roi_index))
         self.catalog._by_id = {r.particle_id: r for r in self.catalog.records}
-        self.sources.append(str(path))
-        if self.selection_file is None:
-            # Without a project, flags are saved next to the first data file and
-            # restored automatically the next time the same files are loaded.
-            self.selection_file = path.parent / "calibration_selection.csv"
         if not self._restoring:
             removed = self._removed_flags_file()
             if removed is not None and removed.exists():
@@ -8674,9 +8723,7 @@ class CalibrationWindow(QMainWindow):
         own = self._import_errors is None
         if own:
             self._import_errors = []
-        for number, file in enumerate(files, 1):
-            self.statusBar().showMessage(f"Indexing {number}/{len(files)}: {file.name}")
-            self.import_file(file, refresh=False)
+        self.import_files(files, refresh=False)
         if own:
             self._report_import_errors()
         if refresh:
@@ -8944,7 +8991,7 @@ class CalibrationWindow(QMainWindow):
                 self._write_flags()
             return
         self._wait_for_writer()
-        rows = self.catalog.selection_rows()
+        rows = self.catalog.selection_rows(decided_only=True)   # flagged/labelled only: unlisted = unreviewed
         flags_file = self.selection_file
         project_file = None
         config = None
@@ -9002,7 +9049,7 @@ class CalibrationWindow(QMainWindow):
             return
         if self.catalog and self.selection_file:
             try:
-                self.catalog.save_selection_file(self.selection_file)
+                self.catalog.save_selection_file(self.selection_file, decided_only=True)
             except OSError as exc:
                 self.save_indicator.setText(f"⚠ Flags NOT saved: {exc}")
                 self.save_indicator.setStyleSheet("color:#c92a2a; font-weight:700; padding: 0 8px;")
@@ -9140,6 +9187,31 @@ class CalibrationWindow(QMainWindow):
         event.accept()
 
 
+def renumbered_batch_names(saved_sets) -> Dict[str, str]:
+    """Old -> new names that number the review batches 1, 2, 3... in creation order.
+
+    Only names of the form "Accepted batch N" / "Rejected batch N" are touched, each
+    prefix counted on its own; merged or hand-named sets keep their names.  Batches
+    are ordered by ``created_utc`` (then by their old number).  Unchanged names are
+    left out, so an empty result means the numbering is already consecutive.
+    """
+    import re
+    pattern = re.compile(r"^(Accepted|Rejected) batch (\d+)$")
+    groups: Dict[str, list] = {}
+    for name, entry in saved_sets.items():
+        match = pattern.match(name)
+        if match:
+            groups.setdefault(match.group(1), []).append(
+                ((entry or {}).get("created_utc") or "", int(match.group(2)), name))
+    mapping = {}
+    for prefix, items in groups.items():
+        for new_index, (_, _, old) in enumerate(sorted(items), 1):
+            new = f"{prefix} batch {new_index}"
+            if new != old:
+                mapping[old] = new
+    return mapping
+
+
 STYLE_SHEET = """
 QMainWindow, QWidget, QScrollArea, QSplitter, QTabWidget, QTabWidget::pane { background: #f4f7fb; color: #192b40; }
 QGroupBox { background: #ffffff; color: #152b43; border: 1px solid #cbd7e5; border-radius: 7px;
@@ -9198,7 +9270,13 @@ def main(argv=None) -> int:
     parser.add_argument("--z-min", type=float, default=-10000.0, help="object-plane slider minimum [µm]")
     parser.add_argument("--z-max", type=float, default=10000.0, help="object-plane slider maximum [µm]")
     parser.add_argument("--z-step", type=float, default=10.0, help="object-plane slider step [µm]")
+    parser.add_argument("--scan-workers", type=int, default=0,
+                        help="MAT files to scan at once when loading (default 0 = choose for this computer: "
+                             "up to 8, half the CPU cores, about 2 GB of free memory each; 1 = one at a time). "
+                             "Also settable with the CPI_SCAN_WORKERS environment variable.")
     args = parser.parse_args(argv)
+    if args.scan_workers > 0:
+        os.environ[SCAN_WORKERS_ENV] = str(args.scan_workers)
     app = QApplication(sys.argv)
     window = CalibrationWindow(args.directory, args.position_file, args.z_min, args.z_max, args.z_step)
     window.show()

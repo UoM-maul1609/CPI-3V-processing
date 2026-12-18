@@ -12,10 +12,11 @@ import functools
 import json
 import math
 import os
+import pickle
 import subprocess
 import sys
 import tempfile
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -593,8 +594,17 @@ def scan_processed_file(filename: os.PathLike, root: Optional[os.PathLike] = Non
     return records
 
 
+def _record_field_names() -> Tuple[str, ...]:
+    return tuple(f.name for f in fields(ParticleRecord))
+
+
 def _scan_via_subprocess(path: Path, root: Path) -> List[ParticleRecord]:
-    fd, temporary = tempfile.mkstemp(prefix="cpi_catalog_", suffix=".json")
+    """Scan one MAT file in a disposable Python process and return its particle records.
+
+    The child writes the records as pickled tuples (one per particle, in the order of the
+    ParticleRecord fields), which is several times faster to write and read than JSON dicts.
+    """
+    fd, temporary = tempfile.mkstemp(prefix="cpi_catalog_", suffix=".pkl")
     os.close(fd)
     try:
         # Prefer the installed package entry point.  Fall back to the file path
@@ -608,14 +618,87 @@ def _scan_via_subprocess(path: Path, root: Path) -> List[ParticleRecord]:
             lines = [line for line in (result.stderr or "").strip().splitlines() if line.strip()]
             message = lines[-1] if lines else f"scanner exited with status {result.returncode}"
             raise ValueError(message.split(": ", 1)[1] if message.startswith(("ValueError", "OSError")) else message)
-        with open(temporary, "r", encoding="utf-8") as handle:
-            rows = json.load(handle)
-        return [ParticleRecord(**row) for row in rows]
+        with open(temporary, "rb") as handle:
+            names, rows = pickle.load(handle)
+        if tuple(names) != _record_field_names():
+            raise ValueError("scanner and workbench disagree on the particle fields (restart the workbench)")
+        return [ParticleRecord(**dict(zip(names, row))) for row in rows]
     finally:
         try:
             os.unlink(temporary)
         except FileNotFoundError:
             pass
+
+
+# --------------------------------------------------------------------------- parallel scanning
+SCAN_WORKERS_ENV = "CPI_SCAN_WORKERS"
+_GB_PER_SCAN = 2.0   # rough peak memory of one scanner process on a large (~250 MB) MAT file
+
+
+def _available_memory_gb() -> Optional[float]:
+    try:
+        if hasattr(os, "sysconf"):
+            page = os.sysconf("SC_PAGE_SIZE")
+            names = os.sysconf_names
+            pages = os.sysconf("SC_AVPHYS_PAGES") if "SC_AVPHYS_PAGES" in names else os.sysconf("SC_PHYS_PAGES") // 2
+            return page * pages / 1e9
+    except (ValueError, OSError, AttributeError):
+        pass
+    return None
+
+
+def default_scan_workers() -> int:
+    """How many MAT files to scan at once.
+
+    ``CPI_SCAN_WORKERS`` (or ``cpi-calibrate --scan-workers``) sets it; 1 scans one file at a
+    time, as before.  Otherwise it is chosen for this computer: at most 8, half the CPU cores,
+    and no more than the free memory allows (about 2 GB per scan), so a small laptop gets 1–2.
+    """
+    value = os.environ.get(SCAN_WORKERS_ENV, "").strip()
+    if value:
+        try:
+            if int(value) > 0:
+                return int(value)
+        except ValueError:
+            pass
+    cores = os.cpu_count() or 1
+    workers = max(1, min(8, cores // 2))
+    memory = _available_memory_gb()
+    if memory is not None:
+        workers = max(1, min(workers, int(memory // _GB_PER_SCAN)))
+    return workers
+
+
+def scan_files_parallel(paths: Sequence[Path], workers: Optional[int] = None,
+                        progress: Optional[Callable[[int, int], None]] = None,
+                        poll: Optional[Callable[[], None]] = None) -> Dict[Path, object]:
+    """Scan several MAT files, ``workers`` at a time, each in its own disposable process.
+
+    Returns {path: list of ParticleRecord, or the exception that its scan raised}.
+    ``progress(done, total)`` is called as files finish; ``poll()`` is called about ten
+    times a second while waiting (the GUI passes QApplication.processEvents).
+    """
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+    paths = [Path(p) for p in paths]
+    results: Dict[Path, object] = {}
+    if not paths:
+        return results
+    workers = max(1, min(int(workers or default_scan_workers()), len(paths)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_scan_via_subprocess, p, p.parent): p for p in paths}
+        pending = set(futures)
+        while pending:
+            done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+            for future in done:
+                try:
+                    results[futures[future]] = future.result()
+                except Exception as exc:          # reported per file by the caller
+                    results[futures[future]] = exc
+            if done and progress:
+                progress(len(results), len(paths))
+            if poll:
+                poll()
+    return results
 
 
 class ParticleCatalog:
@@ -635,12 +718,18 @@ class ParticleCatalog:
         root = Path(directory).resolve()
         files = list_processed_files(root)
         records: List[ParticleRecord] = []
-        for number, filename in enumerate(files, start=1):
-            if progress:
-                progress(number, len(files), filename)
-            if disposable_scanners:
-                records.extend(_scan_via_subprocess(filename, root))
-            else:
+        if disposable_scanners:
+            scanned = scan_files_parallel(
+                files, progress=(lambda done, total: progress(done, total, files[done - 1])) if progress else None)
+            for filename in files:
+                result = scanned[Path(filename)]
+                if isinstance(result, Exception):
+                    raise result
+                records.extend(result)
+        else:
+            for number, filename in enumerate(files, start=1):
+                if progress:
+                    progress(number, len(files), filename)
                 records.extend(scan_processed_file(filename, root=root))
 
         records.sort(key=lambda r: (r.time_matlab, r.source_file, r.roi_index))
@@ -911,8 +1000,10 @@ if __name__ == "__main__":
         input_file = Path(sys.argv[2])
         root = Path(sys.argv[3])
         output_file = Path(sys.argv[4])
-        rows = [asdict(record) for record in scan_processed_file(input_file, root=root)]
-        with open(output_file, "w", encoding="utf-8") as handle:
-            json.dump(rows, handle, allow_nan=True)
+        names = _record_field_names()
+        rows = [tuple(getattr(record, name) for name in names)
+                for record in scan_processed_file(input_file, root=root)]
+        with open(output_file, "wb") as handle:
+            pickle.dump((names, rows), handle, protocol=pickle.HIGHEST_PROTOCOL)
     else:
-        raise SystemExit("internal usage: data.py scan-one INPUT ROOT OUTPUT_JSON")
+        raise SystemExit("internal usage: data.py scan-one INPUT ROOT OUTPUT_PICKLE")
