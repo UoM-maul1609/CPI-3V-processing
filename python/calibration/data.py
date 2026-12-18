@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import functools
+import hashlib
 import json
 import math
 import os
@@ -16,6 +17,7 @@ import pickle
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -604,11 +606,97 @@ def _record_field_names() -> Tuple[str, ...]:
     return tuple(f.name for f in fields(ParticleRecord))
 
 
-def _scan_via_subprocess(path: Path, root: Path) -> List[ParticleRecord]:
+# --------------------------------------------------------------------------- scan cache
+# Scanning a MAT file (reading it and measuring every particle) is most of the time it takes
+# to open a project.  The result is saved in a ".scan_cache" folder beside the MAT file and
+# reused while the MAT file is unchanged (same path, size and modification time) and the
+# scanning code is unchanged.  CPI_SCAN_CACHE=0 turns the cache off; CPI_SCAN_CACHE=<folder>
+# keeps every cache file in that folder instead.
+SCAN_CACHE_DIR = ".scan_cache"
+SCAN_CACHE_ENV = "CPI_SCAN_CACHE"
+
+
+@functools.lru_cache(maxsize=1)
+def _scanner_version() -> str:
+    """Changes whenever this module (which holds the scanner) or the record fields change."""
+    digest = hashlib.sha1(Path(__file__).read_bytes())
+    digest.update(repr(_record_field_names()).encode())
+    return digest.hexdigest()[:16]
+
+
+def _scan_cache_entry(path: Path, root: Path):
+    """(cache file, key) for one MAT file, or (None, None) when caching is off or impossible."""
+    setting = os.environ.get(SCAN_CACHE_ENV, "").strip()
+    if setting == "0":
+        return None, None
+    try:
+        stat = path.stat()
+        key = (str(path.resolve()), str(Path(root).resolve()), stat.st_size, stat.st_mtime_ns, _scanner_version())
+    except OSError:
+        return None, None
+    if setting:
+        name = hashlib.sha1(key[0].encode()).hexdigest()[:20] + "_" + path.name + ".pkl"
+        return Path(setting) / name, key
+    return path.parent / SCAN_CACHE_DIR / (path.name + ".pkl"), key
+
+
+def _read_scan_cache(cache: Path, key) -> Optional[List[ParticleRecord]]:
+    try:
+        with open(cache, "rb") as handle:
+            stored_key, names, rows = pickle.load(handle)
+    except Exception:                      # missing, partly written, or from an old version
+        return None
+    if tuple(stored_key) != tuple(key) or tuple(names) != _record_field_names():
+        return None
+    return _records_from_rows(names, rows)
+
+
+def _records_from_rows(names, rows) -> List[ParticleRecord]:
+    """Build records from (field names, value tuples) with every field set, as
+    ParticleRecord(**fields) would, but without its per-attribute __setattr__ (10x faster)."""
+    names = tuple(names)
+    if names != _record_field_names():
+        return [ParticleRecord(**dict(zip(names, row))) for row in rows]
+    new, cls = object.__new__, ParticleRecord
+    records = []
+    for row in rows:
+        record = new(cls)
+        record.__dict__.update(zip(names, row))
+        records.append(record)
+    return records
+
+
+def _write_scan_cache(cache: Path, key, names, rows) -> None:
+    temporary = cache.with_name(f"{cache.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with open(temporary, "wb") as handle:
+            pickle.dump((tuple(key), tuple(names), rows), handle, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(temporary, cache)
+    except OSError:                        # read-only archive, disk full...: just don't cache
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+
+
+def scan_file_cached(path: Path, root: Path) -> List[ParticleRecord]:
+    """Particle records of one MAT file: from its scan cache if still valid, else by scanning."""
+    path = Path(path)
+    cache, key = _scan_cache_entry(path, root)
+    if cache is not None:
+        records = _read_scan_cache(cache, key)
+        if records is not None:
+            return records
+    return _scan_via_subprocess(path, root, cache=cache, key=key)
+
+
+def _scan_via_subprocess(path: Path, root: Path, cache: Optional[Path] = None, key=None) -> List[ParticleRecord]:
     """Scan one MAT file in a disposable Python process and return its particle records.
 
     The child writes the records as pickled tuples (one per particle, in the order of the
     ParticleRecord fields), which is several times faster to write and read than JSON dicts.
+    With ``cache``, the result is also saved there for the next time (see scan_file_cached).
     """
     fd, temporary = tempfile.mkstemp(prefix="cpi_catalog_", suffix=".pkl")
     os.close(fd)
@@ -628,7 +716,9 @@ def _scan_via_subprocess(path: Path, root: Path) -> List[ParticleRecord]:
             names, rows = pickle.load(handle)
         if tuple(names) != _record_field_names():
             raise ValueError("scanner and workbench disagree on the particle fields (restart the workbench)")
-        return [ParticleRecord(**dict(zip(names, row))) for row in rows]
+        if cache is not None:
+            _write_scan_cache(cache, key, names, rows)
+        return _records_from_rows(names, rows)
     finally:
         try:
             os.unlink(temporary)
@@ -691,7 +781,7 @@ def scan_files_parallel(paths: Sequence[Path], workers: Optional[int] = None,
         return results
     workers = max(1, min(int(workers or default_scan_workers()), len(paths)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(_scan_via_subprocess, p, p.parent): p for p in paths}
+        futures = {pool.submit(scan_file_cached, p, p.parent): p for p in paths}
         pending = set(futures)
         while pending:
             done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
