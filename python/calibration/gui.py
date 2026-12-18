@@ -27,6 +27,7 @@ modified by the GUI.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import copy
 import csv
@@ -81,7 +82,8 @@ try:
     from .time_windows import window_bounds, make_window, suggest_windows, in_window, overlapping
     from .data import (FilterSpec, CPI_DISPLAY, particle_key, ParticleCatalog, ParticleRecord, ParticleStore, PositionLog, stage_burst_check,
                        datetime_to_matlab_datenum, matlab_datenum_to_datetime, _scan_via_subprocess,
-                       scan_files_parallel, default_scan_workers, SCAN_WORKERS_ENV)
+                       scan_files_parallel, default_scan_workers, SCAN_WORKERS_ENV,
+                       STATUS_CODES, FAST_PATHS)
 except ImportError:  # Support ``python gui.py`` from this directory.
     from plot_utils import data_limits, median_trace, trace_extremum
     from selection_state import (apply_box, normalise_sets, make_saved_set, exclusive_batch_ids,
@@ -102,7 +104,8 @@ except ImportError:  # Support ``python gui.py`` from this directory.
     from time_windows import window_bounds, make_window, suggest_windows, in_window, overlapping
     from data import (FilterSpec, CPI_DISPLAY, particle_key, ParticleCatalog, ParticleRecord, ParticleStore, PositionLog, stage_burst_check,
                       datetime_to_matlab_datenum, matlab_datenum_to_datetime, _scan_via_subprocess,
-                       scan_files_parallel, default_scan_workers, SCAN_WORKERS_ENV)
+                       scan_files_parallel, default_scan_workers, SCAN_WORKERS_ENV,
+                       STATUS_CODES, FAST_PATHS)
 
 
 # ----------------------------------------------------------------------------
@@ -3785,6 +3788,18 @@ class CalibrationWindow(QMainWindow):
     def _eligible_base_indices(self):
         return list(self._base_indices)
 
+    def _fast_ok(self):
+        """Use the array fast paths (same results as the loops; CPI_FAST_PATHS=0 turns them off)."""
+        return FAST_PATHS and self.catalog is not None and self.catalog.index_of() is not None
+
+    def _base_array(self):
+        base = self._base_indices
+        cached = getattr(self, "_base_array_cache", None)
+        if cached is None or cached[0] is not base or cached[1] != len(base):
+            cached = (base, len(base), np.asarray(base, dtype=np.int64))
+            self._base_array_cache = cached
+        return cached[2]
+
     def _shown_statuses(self):
         return {s for s, box in self.show_status.items() if box.isChecked()}
 
@@ -3809,6 +3824,28 @@ class CalibrationWindow(QMainWindow):
 
     def _visible_indices(self, kind):
         """Indices drawn (and box-selectable) on the camera or metric plots."""
+        if not self._fast_ok():
+            return self._visible_indices_loop(kind)
+        base = self._base_array()
+        if not base.size:
+            return []
+        codes = self.catalog.flag_arrays()[0]
+        shown_codes = np.array([STATUS_CODES[s] for s in self._shown_statuses() if s in STATUS_CODES], np.int8)
+        in_shown = np.isin(codes[base], shown_codes)
+        selected = self.catalog.indices_for(self.selected_ids)
+        mask = np.isin(base, selected) if selected.size else np.zeros(base.size, dtype=bool)
+        if kind == "metric" and self.selection_only_cb.isChecked():
+            group = self._focus_group()[0]
+            if group is not None:
+                members = self.catalog.indices_for(group)
+                if members.size:
+                    mask |= np.isin(base, members) & in_shown
+                return base[mask].tolist()
+        mask |= in_shown
+        return base[mask].tolist()
+
+    def _visible_indices_loop(self, kind):
+        """The original particle-by-particle version of _visible_indices (reference)."""
         records = self._records()
         shown = self._shown_statuses()
         selected = self.selected_ids
@@ -3993,7 +4030,10 @@ class CalibrationWindow(QMainWindow):
     def _reference_steps(self):
         if self._steps_cache is None:
             records = self._records()
-            times = {r.particle_id: r.time_matlab for r in records}
+            if self._fast_ok():
+                times = _TimeLookup(self.catalog)
+            else:
+                times = {r.particle_id: r.time_matlab for r in records}
             self._steps_cache = reference_steps(self.saved_sets, times)
             if self._session_of is None or len(self._session_of) != len(records):
                 labels = session_labels([r.time_matlab for r in records])
@@ -4110,6 +4150,17 @@ class CalibrationWindow(QMainWindow):
         if len(indices) <= cap:
             return indices
         step = math.ceil(len(indices) / cap)
+        if self._fast_ok():
+            arr = np.asarray(indices, dtype=np.int64)
+            keep = np.zeros(arr.size, dtype=bool)
+            keep[::step] = True
+            wanted = set(self.selected_ids)
+            if self.current_id is not None:
+                wanted.add(self.current_id)
+            extra = self.catalog.indices_for(wanted)
+            if extra.size:
+                keep |= np.isin(arr, extra)
+            return arr[keep].tolist()
         records = self._records()
         keep = set(indices[::step])
         keep.update(i for i in indices if records[i].particle_id in self.selected_ids
@@ -4521,9 +4572,18 @@ class CalibrationWindow(QMainWindow):
         x0, x1 = sorted((first[0], last[0]))
         y0, y1 = sorted((first[1], last[1]))
         records = self._records()
-        visible = [records[i] for i in self._visible_indices(canvas.kind)]
+        visible_idx = self._visible_indices(canvas.kind)
+        fast_camera = canvas.kind == "camera" and self._fast_ok()
+        if fast_camera:
+            vis = np.asarray(visible_idx, dtype=np.int64)
+            all_x, all_y = self.catalog.image_xy()
+            xs, ys = all_x[vis], all_y[vis]
+            visible = None
+        else:
+            visible = [records[i] for i in visible_idx]
         if canvas.kind == "camera":
-            xs, ys = self._values("camera", visible)
+            if not fast_camera:
+                xs, ys = self._values("camera", visible)
             where = "camera X–Y"
             axis_info = ("camera",)
         else:
@@ -4532,8 +4592,12 @@ class CalibrationWindow(QMainWindow):
             where = f"{dict(METRICS)[metric].split(' [')[0].lower()} plot"
             axis_info = ("plot", self.position_metric.currentData(), metric)
         inside_mask = (xs >= x0) & (xs <= x1) & (ys >= y0) & (ys <= y1)
-        inside = {visible[i].particle_id for i in np.flatnonzero(inside_mask)}
-        statuses = {r.particle_id: r.status for r in visible}
+        if visible is None:
+            inside_records = [records[i] for i in vis[np.flatnonzero(inside_mask)]]
+        else:
+            inside_records = [visible[i] for i in np.flatnonzero(inside_mask)]
+        inside = {r.particle_id for r in inside_records}
+        statuses = {r.particle_id: r.status for r in inside_records}   # only IDs inside the box are looked up
         new, to_reject = apply_box(self.selected_ids, inside, mode, statuses, self.pick_scope.currentData())
         fallback_note = ""
         if mode in ("new", "add") and inside and new == (set(self.selected_ids) if mode == "add" else set()):
@@ -4977,11 +5041,15 @@ class CalibrationWindow(QMainWindow):
         self.selected_ids = set(entry["selected"])
         self.regions = list(entry["regions"])
         records = self.catalog._by_id if self.catalog else {}
+        changed = []
         for pid, (status, reason, label, length, width) in entry["statuses"].items():
             if pid in records:
                 r = records[pid]
                 r.status, r.reject_reason, r.label = status, reason, label
                 r.actual_length_um, r.actual_width_um = length, width
+                changed.append(r)
+        if self.catalog is not None:
+            self.catalog.flags_changed(changed)
         if entry["sets"] is not None:
             self.saved_sets = entry["sets"]
             self.active_reference_set = entry["active_set"]
@@ -5116,9 +5184,18 @@ class CalibrationWindow(QMainWindow):
 
     def _update_counts(self):
         records = self._records()
-        counts = {"undecided": 0, "keep": 0, "reject": 0}
-        for r in records:
-            counts[r.status] = counts.get(r.status, 0) + 1
+        codes = None
+        if self._fast_ok() and records:
+            codes = self.catalog.flag_arrays()[0]
+            if np.any(codes > 2):
+                codes = None                  # an unexpected status: count it the long way
+        if codes is not None:
+            totals = np.bincount(codes, minlength=3)
+            counts = {"undecided": int(totals[0]), "keep": int(totals[1]), "reject": int(totals[2])}
+        else:
+            counts = {"undecided": 0, "keep": 0, "reject": 0}
+            for r in records:
+                counts[r.status] = counts.get(r.status, 0) + 1
         committed = committed_particle_ids(self.saved_sets)
         if hasattr(self, "count_labels"):
             for key in counts:
@@ -5132,8 +5209,14 @@ class CalibrationWindow(QMainWindow):
                 f"<span style='color:#516579'>Reviewed {done:,} of {len(records):,} "
                 f"({100 * done / total:.0f}%)</span>")
         shown = {s: 0 for s in counts}
-        for i in self._base_indices:
-            shown[records[i].status] += 1
+        if codes is not None:
+            base = self._base_array()
+            totals = np.bincount(codes[base], minlength=3) if base.size else np.zeros(3, dtype=np.int64)
+            for status in shown:
+                shown[status] = int(totals[STATUS_CODES[status]])
+        else:
+            for i in self._base_indices:
+                shown[records[i].status] += 1
         for status, box in self.show_status.items():
             box.setText(f"{'✕' if status == 'reject' else '●'} {STATUS_NAME[status]} ({shown[status]:,})")
 
@@ -5175,15 +5258,18 @@ class CalibrationWindow(QMainWindow):
     # ------------------------------------------------------------ flagging --
     def _set_flags(self, ids, status, reason=""):
         by_id = self.catalog._by_id
+        changed = []
         for pid in ids:
             record = by_id.get(pid)
             if record is not None:
+                changed.append(record)
                 record.status = status
                 record.reject_reason = reason if status == "reject" else ""
                 if status == "keep" and self._accept_label_name():
                     self._set_label(record, self._accept_label_name())
                 elif status == "undecided":
                     self._set_label(record, "")  # back to the default: unreviewed, unlabelled
+        self.catalog.flags_changed(changed)
         self._prune_batches(ids, status)
 
     def _prune_batches(self, ids, status):
@@ -5220,9 +5306,13 @@ class CalibrationWindow(QMainWindow):
             if record.label:
                 record.actual_length_um = record.actual_width_um = float("nan")
             record.label = ""
+            if self.catalog is not None:
+                self.catalog.flags_changed([record])
             return
         label = self.labels.get(name)
         record.label = label.name if label else name
+        if self.catalog is not None:
+            self.catalog.flags_changed([record])
         if label is not None:
             record.actual_length_um = label.length_um
             record.actual_width_um = label.width_um
@@ -5425,7 +5515,21 @@ class CalibrationWindow(QMainWindow):
     def _rebuild_browse(self):
         records = self._records()
         scope = self._effective_browse_scope()
-        if scope == "selection":
+        if self._fast_ok():
+            base = self._base_array()
+            if scope == "selection":
+                filtered = base[np.isin(base, self.catalog.indices_for(self.selected_ids))].tolist()
+            elif scope == "batch":
+                group = self._focus_group()[0] or set()
+                filtered = base[np.isin(base, self.catalog.indices_for(group))].tolist()
+            elif scope in ("undecided", "keep", "reject"):
+                codes = self.catalog.flag_arrays()[0]
+                filtered = base[codes[base] == STATUS_CODES[scope]].tolist() if base.size else []
+            else:
+                filtered = list(self._base_indices)
+            self.filtered = filtered
+            self._filtered_pos = _PositionLookup(self.catalog, filtered)
+        elif scope == "selection":
             filtered = [i for i in self._base_indices if records[i].particle_id in self.selected_ids]
         elif scope == "batch":
             group = self._focus_group()[0] or set()
@@ -5434,8 +5538,10 @@ class CalibrationWindow(QMainWindow):
             filtered = [i for i in self._base_indices if records[i].status == scope]
         else:
             filtered = list(self._base_indices)
-        self.filtered = filtered
-        self._filtered_pos = {records[i].particle_id: pos for pos, i in enumerate(filtered)}
+        if not self._fast_ok():
+            self.filtered = filtered
+            self._filtered_pos = {records[i].particle_id: pos for pos, i in enumerate(filtered)}
+        filtered = self.filtered
         if self.current_id in self._filtered_pos:
             self.cursor = self._filtered_pos[self.current_id]
         else:
@@ -5892,6 +5998,9 @@ class CalibrationWindow(QMainWindow):
 
     # ---------------------------------------------------------------- labels --
     def _label_counts(self):
+        if self._fast_ok() and self.catalog.records:
+            _codes, labels, has_label, _reasons = self.catalog.flag_arrays()
+            return dict(collections.Counter(labels[has_label].tolist()))
         counts = {}
         for record in self._records():
             if record.label:
@@ -6036,6 +6145,7 @@ class CalibrationWindow(QMainWindow):
         for window in CalibrationWindow._windows:
             if window is not self and window.labels is self.labels and window.catalog is not None:
                 apply_label_dimensions(window.catalog.records, window.labels)
+                window.catalog.flags_changed()
                 window._refresh_label_widgets()
 
     def new_label(self):
@@ -6192,6 +6302,7 @@ class CalibrationWindow(QMainWindow):
             os.environ.pop("CPI_CALIBRATION_LABELS", None)
         if self.catalog:
             apply_label_dimensions(self.catalog.records, self.labels)
+            self.catalog.flags_changed()
         for window in CalibrationWindow._windows:
             if window is not self and window.labels.path.expanduser().resolve() == target:
                 window.labels = self.labels
@@ -6723,6 +6834,7 @@ class CalibrationWindow(QMainWindow):
                     first["path"], first.get("series"), first.get("time_basis"))
             matched = self._apply_stage_positions()
             apply_label_dimensions(self.catalog.records, self.labels)
+            self.catalog.flags_changed()
             self._save_label_library()
             self._restoring = False
             self._invalidate_reference_steps()
@@ -8222,6 +8334,7 @@ class CalibrationWindow(QMainWindow):
             self._save_label_library()
             self._toast(f"Added labels from the project to your library: {', '.join(added)}")
         apply_label_dimensions(self.catalog.records, self.labels)
+        self.catalog.flags_changed()
         for key, pair in config.get("filters", {}).items():
             if key in self.filter_fields and len(pair) == 2:
                 self.filter_fields[key][0].setText(pair[0])
@@ -8615,6 +8728,7 @@ class CalibrationWindow(QMainWindow):
                     writer.writerows(kept_rows)
         self.catalog.records = [r for r in self.catalog.records if r.source_file not in paths]
         self.catalog._by_id = {r.particle_id: r for r in self.catalog.records}
+        self.catalog.records_changed()
         self.sources = [src for src in self.sources if src not in paths]
         self.selected_ids -= ids
         if self.current_id in ids:
@@ -8695,6 +8809,7 @@ class CalibrationWindow(QMainWindow):
             return
         self.catalog.records.sort(key=lambda r: (r.time_matlab, r.source_file, r.roi_index))
         self.catalog._by_id = {r.particle_id: r for r in self.catalog.records}
+        self.catalog.records_changed()
         if not self._restoring:
             removed = self._removed_flags_file()
             if removed is not None and removed.exists():
@@ -8702,6 +8817,7 @@ class CalibrationWindow(QMainWindow):
             if self.selection_file.exists():
                 self._last_match_report = self.catalog.apply_selection_file(self.selection_file)
             apply_label_dimensions(self.catalog.records, self.labels)
+            self.catalog.flags_changed()
         if self.position_file or self.extra_position_files:
             try:
                 self._apply_stage_positions()
@@ -9185,6 +9301,57 @@ class CalibrationWindow(QMainWindow):
         if self in CalibrationWindow._windows:
             CalibrationWindow._windows.remove(self)
         event.accept()
+
+
+class _PositionLookup:
+    """particle_id -> position in the browse list, without a dict entry for every particle.
+
+    Answers ``get``, ``in`` and ``[]`` exactly like the dict it replaces.
+    """
+
+    def __init__(self, catalog, filtered):
+        self._index = catalog.index_of()
+        positions = np.full(len(catalog.records), -1, dtype=np.int64)
+        if len(filtered):
+            positions[np.asarray(filtered, dtype=np.int64)] = np.arange(len(filtered), dtype=np.int64)
+        self._positions = positions
+
+    def get(self, pid, default=None):
+        i = self._index.get(pid)
+        if i is None:
+            return default
+        position = self._positions[i]
+        return int(position) if position >= 0 else default
+
+    def __contains__(self, pid):
+        return self.get(pid) is not None
+
+    def __getitem__(self, pid):
+        position = self.get(pid)
+        if position is None:
+            raise KeyError(pid)
+        return position
+
+    def __len__(self):
+        return int(np.count_nonzero(self._positions >= 0))
+
+
+class _TimeLookup:
+    """particle_id -> acquisition time, answering ``in`` and ``[]`` like the full dict did."""
+
+    def __init__(self, catalog):
+        self._index = catalog.index_of()
+        self._times = catalog.times()
+
+    def __contains__(self, pid):
+        return pid in self._index
+
+    def __getitem__(self, pid):
+        return float(self._times[self._index[pid]])
+
+    def get(self, pid, default=None):
+        i = self._index.get(pid)
+        return default if i is None else float(self._times[i])
 
 
 def renumbered_batch_names(saved_sets) -> Dict[str, str]:

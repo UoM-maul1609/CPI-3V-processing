@@ -24,6 +24,12 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import scipy.io as sio
 
+# Review states as small integers, for the array fast paths (ParticleCatalog.flag_arrays).
+STATUS_CODES = {"undecided": 0, "keep": 1, "reject": 2}
+UNKNOWN_STATUS_CODE = 3
+# CPI_FAST_PATHS=0 switches the workbench back to the original particle-by-particle loops.
+FAST_PATHS = os.environ.get("CPI_FAST_PATHS", "1").strip() != "0"
+
 
 EXCLUDED_MAT_FILES = {"timeseries.mat", "full_backgrounds.mat"}
 
@@ -706,6 +712,95 @@ class ParticleCatalog:
         self.root = Path(root).resolve()
         self.records = list(records)
         self._by_id = {record.particle_id: record for record in self.records}
+        self._records_version = 0
+        self._flags_version = 0
+
+    # ---- array caches for large sessions --------------------------------------------
+    # Every place that changes a record's status, label or reject reason calls
+    # flags_changed(); every place that replaces, extends or re-sorts ``records``
+    # calls records_changed().  The caches are rebuilt on the next use.
+    def flags_changed(self, records=None) -> None:
+        """Status/label/reason changed.  ``records``: the records that changed, so the cached
+        arrays are patched in place instead of rebuilt; None means any record may have changed."""
+        cached = self.__dict__.get("_flag_cache")
+        if records is not None and cached is not None \
+                and cached[0] == (self._records_key(), getattr(self, "_flags_version", 0)):
+            index = self.index_of()
+            if index is not None:
+                codes, labels, has_label, reasons = cached[1:]
+                get, ok = STATUS_CODES.get, True
+                for r in records:
+                    i = index.get(r.particle_id)
+                    if i is None or self.records[i] is not r:
+                        ok = False
+                        break
+                    codes[i] = get(r.status, UNKNOWN_STATUS_CODE)
+                    labels[i] = r.label
+                    has_label[i] = bool(r.label)
+                    reasons[i] = bool(r.reject_reason)
+                if ok:
+                    return
+        self._flags_version = getattr(self, "_flags_version", 0) + 1
+
+    def records_changed(self) -> None:
+        self._records_version = getattr(self, "_records_version", 0) + 1
+        self.flags_changed()
+
+    def _records_key(self):
+        return (id(self.records), len(self.records), getattr(self, "_records_version", 0))
+
+    def index_of(self) -> Optional[Dict[str, int]]:
+        """particle_id -> position in ``records`` (None if IDs are not unique)."""
+        key = self._records_key()
+        cached = self.__dict__.get("_index_cache")
+        if cached is None or cached[0] != key:
+            index = {r.particle_id: i for i, r in enumerate(self.records)}
+            cached = (key, index if len(index) == len(self.records) else None)
+            self._index_cache = cached
+        return cached[1]
+
+    def indices_for(self, ids) -> Optional[np.ndarray]:
+        """Sorted positions of the given particle IDs that are loaded (None if IDs are not unique)."""
+        index = self.index_of()
+        if index is None:
+            return None
+        found = [index[p] for p in ids if p in index]
+        return np.unique(np.asarray(found, dtype=np.int64))
+
+    def times(self) -> np.ndarray:
+        key = self._records_key()
+        cached = self.__dict__.get("_time_cache")
+        if cached is None or cached[0] != key:
+            cached = (key, np.fromiter((r.time_matlab for r in self.records), float, len(self.records)))
+            self._time_cache = cached
+        return cached[1]
+
+    def image_xy(self) -> Tuple[np.ndarray, np.ndarray]:
+        key = self._records_key()
+        cached = self.__dict__.get("_xy_cache")
+        if cached is None or cached[0] != key:
+            n = len(self.records)
+            xs = np.fromiter((r.image_x_px for r in self.records), float, n)
+            ys = np.fromiter((r.image_y_px for r in self.records), float, n)
+            cached = (key, xs, ys)
+            self._xy_cache = cached
+        return cached[1], cached[2]
+
+    def flag_arrays(self):
+        """(status codes int8, labels, has-label bool, has-reason bool), one entry per record, cached."""
+        key = (self._records_key(), getattr(self, "_flags_version", 0))
+        cached = self.__dict__.get("_flag_cache")
+        if cached is None or cached[0] != key:
+            n = len(self.records)
+            get = STATUS_CODES.get
+            codes = np.fromiter((get(r.status, UNKNOWN_STATUS_CODE) for r in self.records), np.int8, n)
+            labels = np.empty(n, dtype=object)
+            labels[:] = [r.label for r in self.records]
+            has_label = np.fromiter((bool(lab) for lab in labels), bool, n)
+            reasons = np.fromiter((bool(r.reject_reason) for r in self.records), bool, n)
+            cached = (key, codes, labels, has_label, reasons)
+            self._flag_cache = cached
+        return cached[1], cached[2], cached[3], cached[4]
 
     @classmethod
     def from_directory(
@@ -831,6 +926,7 @@ class ParticleCatalog:
                     record.object_plane_um = float(row.get("object_plane_um", 0.0))
                 except ValueError:
                     record.object_plane_um = 0.0
+        self.flags_changed()
         return report
 
     # Decisions plus what is needed to re-find each particle (time + ROI corners, robust to
@@ -849,8 +945,14 @@ class ParticleCatalog:
         are built once per particle and cached; only the decision columns are
         read each time.
         """
-        records = [r for r in self.records if not decided_only or r.status != "undecided" or r.label
-                   or r.reject_reason]
+        if decided_only and FAST_PATHS and self.records:
+            codes, _labels, has_label, reasons = self.flag_arrays()
+            keep = (codes != 0) | has_label | reasons
+            all_records = self.records
+            records = [all_records[i] for i in np.flatnonzero(keep)]
+        else:
+            records = [r for r in self.records if not decided_only or r.status != "undecided" or r.label
+                       or r.reject_reason]
         cache = self.__dict__.setdefault("_row_cache", {})
         missing = [r for r in records if id(r) not in cache]
         if missing:
