@@ -422,7 +422,12 @@ def list_processed_files(directory: os.PathLike) -> List[Path]:
 
 # Particle ROI image-type codes written by the two instruments (see proc/imageStats.py).
 CPI_PARTICLE_TYPES = {89: "CPI3v", 33857: "CPI1.0"}
-CPI_DISPLAY = {"CPI3v": "CPI-3V", "CPI1.0": "CPI 1.0"}
+CPI_DISPLAY = {"CPI3v": "CPI-3V", "CPI1.0": "CPI 1.0", "CPI1.5": "CPI 1.5", "CPI2.0": "CPI 2.0"}
+# The instrument models a project can be set to (Calibration ▸ instrument).  What can be
+# *detected* from the files is only their format, which follows the acquisition software,
+# not the model: "CPI3v" = files with the "SPEC ROI Images" header, "CPI1.0" = the older format.
+CPI_MODELS = {"CPI1.0": "CPI 1.0", "CPI1.5": "CPI 1.5", "CPI2.0": "CPI 2.0", "CPI3v": "CPI-3V"}
+FILE_FORMAT_DISPLAY = {"CPI3v": "SPEC-format files (newer software)", "CPI1.0": "old-format files"}
 
 
 def detect_cpi_type(image_types) -> str:
@@ -1007,11 +1012,80 @@ class ParticleCatalog:
             record.stage_x = float(stage_x)
             record.stage_y = float(stage_y)
 
+    def _field_array(self, name, default=float("nan")) -> np.ndarray:
+        """One float per record of a field that never changes once loaded (cached)."""
+        key = self._records_key()
+        cache = self.__dict__.setdefault("_field_cache", {})
+        hit = cache.get(name)
+        if hit is None or hit[0] != key:
+            hit = (key, np.fromiter((getattr(r, name, default) for r in self.records), float, len(self.records)))
+            cache[name] = hit
+        return hit[1]
+
+    def full_frame_mask(self, full: bool) -> np.ndarray:
+        key = (self._records_key(), full)
+        cached = self.__dict__.get("_frame_mask_" + str(full))
+        if cached is None or cached[0] != key:
+            cached = (key, np.fromiter((r.is_full_frame == full for r in self.records), bool, len(self.records)))
+            self.__dict__["_frame_mask_" + str(full)] = cached
+        return cached[1]
+
     def filtered_indices(self, spec: FilterSpec) -> List[int]:
-        return [i for i, record in enumerate(self.records) if spec.matches(record)]
+        if not (FAST_PATHS and self.records) or (spec.status and spec.status != "all"
+                                                 and spec.status not in STATUS_CODES):
+            return [i for i, record in enumerate(self.records) if spec.matches(record)]
+        # The same tests as FilterSpec.matches, on arrays.
+        keep = np.ones(len(self.records), dtype=bool)
+        for name, lower, upper in (("length_um", spec.length_min, spec.length_max),
+                                   ("width_um", spec.width_min, spec.width_max),
+                                   ("focus", spec.focus_min, spec.focus_max),
+                                   ("image_x_px", spec.x_min, spec.x_max),
+                                   ("image_y_px", spec.y_min, spec.y_max),
+                                   ("time_matlab", spec.time_min, spec.time_max),
+                                   ("local_illum", spec.illum_min, spec.illum_max)):
+            if lower is None and upper is None:
+                continue
+            values = self._field_array(name)
+            finite = np.isfinite(values)
+            with np.errstate(invalid="ignore"):
+                if lower is not None:
+                    keep &= finite & ~(values < lower)
+                if upper is not None:
+                    keep &= finite & ~(values > upper)
+        if spec.cutoff_min is not None or spec.cutoff_max is not None:
+            cut = self._field_array("cutoff_pct")
+            finite = np.isfinite(cut)
+            bad = np.zeros(len(cut), dtype=bool)
+            with np.errstate(invalid="ignore"):
+                if spec.cutoff_min is not None:
+                    bad |= cut < spec.cutoff_min
+                if spec.cutoff_max is not None:
+                    bad |= cut > spec.cutoff_max
+            keep &= ~(finite & bad)
+        if spec.ratio_min is not None or spec.ratio_max is not None:
+            length = self._field_array("length_um")
+            actual = np.fromiter((r.actual_length_um for r in self.records), float, len(self.records))
+            with np.errstate(invalid="ignore", divide="ignore"):
+                ratio = np.where(actual > 0, length / np.where(actual > 0, actual, 1.0), np.nan)
+                ok = np.isfinite(ratio)
+                if spec.ratio_min is not None:
+                    ok &= ~(ratio < spec.ratio_min)
+                if spec.ratio_max is not None:
+                    ok &= ~(ratio > spec.ratio_max)
+            keep &= ok
+        if spec.status and spec.status != "all":
+            keep &= self.flag_arrays()[0] == STATUS_CODES[spec.status]
+        return np.flatnonzero(keep).tolist()
 
     def key_index(self) -> Dict[tuple, List[ParticleRecord]]:
+        # The keys come from ROI time and position, which never change once loaded, so the
+        # index is reused until the particle list itself changes.
+        key = self._records_key()
+        cached = self.__dict__.get("_key_index_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
         index: Dict[tuple, List[ParticleRecord]] = {}
+        self._key_index_cache = (key, index)
         for record in self.records:
             key = record.match_key
             if key is not None:
@@ -1041,7 +1115,7 @@ class ParticleCatalog:
             narrowed = hit or narrowed
         return narrowed[0] if len(narrowed) == 1 else None
 
-    def apply_selection_file(self, filename: os.PathLike) -> MatchReport:
+    def apply_selection_file(self, filename: os.PathLike, poll: Optional[Callable[[], None]] = None) -> MatchReport:
         """Re-attach saved flags/labels to the loaded particles.
 
         Rows are matched by ROI time + camera position (robust to
@@ -1060,6 +1134,8 @@ class ParticleCatalog:
             reader = csv.DictReader(handle)
             for row in reader:
                 report.rows += 1
+                if poll is not None and report.rows % 20000 == 0:
+                    poll()
                 old_id = row.get("particle_id", "")
                 key = particle_key(row.get("time_matlab"), row.get("image_x_px"), row.get("image_y_px"))
                 if key is not None:
@@ -1082,18 +1158,21 @@ class ParticleCatalog:
                         continue
                     report.by_id_only += 1
                 report.id_map[old_id] = record.particle_id
+                # These fields have no side effects in ParticleRecord.__setattr__, so they are
+                # written straight into the record (same result, several times faster).
+                values = record.__dict__
                 status = row.get("status", "undecided")
                 if status in {"undecided", "keep", "reject"}:
-                    record.status = status
-                record.reject_reason = row.get("reject_reason", "")
-                record.label = (row.get("label") or "").strip()
+                    values["status"] = status
+                values["reject_reason"] = row.get("reject_reason", "")
+                values["label"] = (row.get("label") or "").strip()
                 for field in ("actual_length_um", "actual_width_um", "instrument"):
                     if row.get(field) not in (None, ""):
-                        setattr(record, field, row[field] if field == "instrument" else float(row[field]))
+                        values[field] = row[field] if field == "instrument" else float(row[field])
                 try:
-                    record.object_plane_um = float(row.get("object_plane_um", 0.0))
+                    values["object_plane_um"] = float(row.get("object_plane_um", 0.0))
                 except ValueError:
-                    record.object_plane_um = 0.0
+                    values["object_plane_um"] = 0.0
         self.flags_changed()
         return report
 

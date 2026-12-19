@@ -20,7 +20,8 @@ import tempfile
 from pathlib import Path
 
 LEAD_COLUMNS = ("project", "cpi_type", "cpi_id")
-DISPLAY = {"CPI3v": "CPI-3V", "CPI1.0": "CPI 1.0"}
+DISPLAY = {"CPI3v": "CPI-3V", "CPI1.0": "CPI 1.0", "CPI1.5": "CPI 1.5", "CPI2.0": "CPI 2.0"}
+FORMAT_ONLY = {"CPI3v": "SPEC-format files (model not set)", "CPI1.0": "old-format files (model not set)"}
 
 
 def export_path(project_file) -> Path:
@@ -35,8 +36,11 @@ def project_instrument(project_file):
     except (OSError, ValueError):
         return "", ""
     inst = config.get("instrument") or {}
-    cpi = str(inst.get("type") or inst.get("detected") or "")
-    return DISPLAY.get(cpi, cpi), str(inst.get("id", ""))
+    if inst.get("type"):
+        cpi = str(inst["type"])
+        return DISPLAY.get(cpi, cpi), str(inst.get("id", ""))
+    cpi = str(inst.get("detected") or "")     # only the file format is known
+    return FORMAT_ONLY.get(cpi, cpi), str(inst.get("id", ""))
 
 
 def _utc(timestamp):

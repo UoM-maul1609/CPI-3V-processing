@@ -53,7 +53,7 @@ except ImportError:
     from transmission_profiles import normalised_transmission, feret_profile, aggregate_profiles
 from matplotlib.ticker import FuncFormatter
 import matplotlib.patheffects as mpl_path_effects
-from PySide6.QtCore import Qt, QItemSelectionModel, QObject, QDateTime, QRect, QSize, QTimer, QPoint, QPointF, QThread, Signal, QSettings
+from PySide6.QtCore import Qt, QItemSelectionModel, QObject, QDateTime, QRect, QSize, QTimer, QPoint, QPointF, QThread, Signal, QSettings, QEventLoop
 from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QIcon, QImage, QKeySequence,
                            QPainter, QPen, QPixmap, QShortcut, QPolygonF)
 from PySide6.QtWidgets import (
@@ -84,6 +84,7 @@ try:
                        datetime_to_matlab_datenum, matlab_datenum_to_datetime, _scan_via_subprocess,
                        scan_files_parallel, default_scan_workers, SCAN_WORKERS_ENV,
                        STATUS_CODES, FAST_PATHS, append_flag_journal, clear_flag_journal,
+                       CPI_MODELS, FILE_FORMAT_DISPLAY,
                        consolidate_flags_file)
 except ImportError:  # Support ``python gui.py`` from this directory.
     from plot_utils import data_limits, median_trace, trace_extremum
@@ -107,6 +108,7 @@ except ImportError:  # Support ``python gui.py`` from this directory.
                       datetime_to_matlab_datenum, matlab_datenum_to_datetime, _scan_via_subprocess,
                        scan_files_parallel, default_scan_workers, SCAN_WORKERS_ENV,
                        STATUS_CODES, FAST_PATHS, append_flag_journal, clear_flag_journal,
+                       CPI_MODELS, FILE_FORMAT_DISPLAY,
                        consolidate_flags_file)
 
 
@@ -2986,8 +2988,8 @@ class CalibrationWindow(QMainWindow):
         grid = QGridLayout(instrument)
         grid.addWidget(QLabel("CPI"), 0, 0)
         self.cpi_type = QComboBox()
-        self.cpi_type.addItem("(detect from data)", "")
-        for key, text in CPI_DISPLAY.items():
+        self.cpi_type.addItem("(not set: file format only)", "")
+        for key, text in CPI_MODELS.items():
             self.cpi_type.addItem(text, key)
         self.cpi_type.addItem("Other", "other")
         grid.addWidget(self.cpi_type, 0, 1)
@@ -5004,6 +5006,8 @@ class CalibrationWindow(QMainWindow):
                 self._hover_timer.start(250)
 
     def _hover_load_image(self):
+        if getattr(self, "_loading_depth", 0):
+            return
         record = self._hover_pending
         if record is None or not self.hover.isVisible() or self.hover.particle_id != record.particle_id:
             return
@@ -6526,14 +6530,11 @@ class CalibrationWindow(QMainWindow):
     def _instrument_changed(self):
         counts = self._detected_cpi()
         if counts:
-            detected = ", ".join(f"{CPI_DISPLAY.get(k, k)} ({n:,} ROIs)" for k, n in sorted(counts.items()))
-            text = f"Detected from the image-type codes: <b>{detected}</b>."
-            chosen = self.cpi_type.currentData()
+            detected = ", ".join(f"{FILE_FORMAT_DISPLAY.get(k, k)} ({n:,} ROIs)" for k, n in sorted(counts.items()))
+            text = (f"File format: <b>{detected}</b>. The format follows the acquisition software, "
+                    "not the CPI model: set the model above.")
             if len(counts) > 1:
-                text += " <span style='color:#c92a2a'>The loaded files come from different instruments.</span>"
-            elif chosen in CPI_DISPLAY and chosen not in counts:
-                text += (f" <span style='color:#c92a2a'>This differs from the chosen type "
-                         f"({CPI_DISPLAY[chosen]}) — check.</span>")
+                text += " <span style='color:#c92a2a'>The loaded files are in different formats.</span>"
         else:
             text = "Load data to detect the CPI type."
         self.cpi_detected.setText(text)
@@ -6544,7 +6545,9 @@ class CalibrationWindow(QMainWindow):
         parts = [self.project_file.stem if self.project_file else "no project"]
         if getattr(self, "merged_from", None):
             parts[0] += " (merged viewing copy — label in the original projects)"
-        parts += [v for v in (CPI_DISPLAY.get(cpi, cpi), ident) if v]
+        shown = CPI_DISPLAY.get(cpi, cpi) if self.cpi_type.currentData() else \
+            (FILE_FORMAT_DISPLAY.get(cpi, cpi) + ", model not set" if cpi else "")
+        parts += [v for v in (shown, ident) if v]
         self.setWindowTitle("CPI · Calibration Workbench v12 — " + " · ".join(parts))
 
     def open_sizing_dialog(self):
@@ -8335,7 +8338,28 @@ class CalibrationWindow(QMainWindow):
             self.open_project(filename)
             self._update_window_title()
 
+    # ---- staying responsive during long loads -------------------------------------------
+    # While a project or files load, the window keeps repainting and answering the desktop
+    # (no "not responding") but takes no clicks or keys, and saves wait until the load is done.
+    @contextlib.contextmanager
+    def _loading(self):
+        self._loading_depth = getattr(self, "_loading_depth", 0) + 1
+        try:
+            yield
+        finally:
+            self._loading_depth -= 1
+
+    def _pump(self, message=None):
+        if message:
+            self.statusBar().showMessage(message)
+        if getattr(self, "_loading_depth", 0):
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+
     def open_project(self, filename: str) -> None:
+        with self._loading():
+            self._open_project(filename)
+
+    def _open_project(self, filename: str) -> None:
         config = expand_project_config(json.loads(Path(filename).read_text(encoding="utf-8")))
         self._restoring = True
         self.project_file = Path(filename).resolve()
@@ -8387,7 +8411,9 @@ class CalibrationWindow(QMainWindow):
             lines.append(f"{loaded:,} particles loaded." + (" Your saved flags file is left untouched until "
                                                              "particles load." if not loaded else ""))
             QMessageBox.warning(self, "Project files", "\n\n".join(lines))
-        report = self.catalog.apply_selection_file(self.selection_file)
+        self._pump("Matching saved flags…")
+        report = self.catalog.apply_selection_file(self.selection_file, poll=self._pump)
+        self._pump("Restoring batches…")
         self._remap_saved_ids(report.id_map, config.get("particle_keys", {}))
         added = self.labels.merge(config.get("labels", []))
         if added:
@@ -8607,12 +8633,14 @@ class CalibrationWindow(QMainWindow):
             return []
         theta = self.plane_normal.value()
         cpi_type, cpi_id = self.instrument_info()
+        cpi_shown = CPI_DISPLAY.get(cpi_type, cpi_type) if self.cpi_type.currentData() else \
+            (FILE_FORMAT_DISPLAY.get(cpi_type, cpi_type) + ", model not set" if cpi_type else "")
         rows = []
         for r in self.catalog.records:
             if r.status != "keep":
                 continue
             ref, source, kind = self._reference_for(r, use_editor=False)
-            row = dict(cpi_type=CPI_DISPLAY.get(cpi_type, cpi_type), cpi_id=cpi_id,
+            row = dict(cpi_type=cpi_shown, cpi_id=cpi_id,
                        particle_id=r.particle_id, source_file=r.source_file, roi_index=r.roi_index,
                        time_iso=r.time_iso, time_matlab=r.time_matlab, label=r.label,
                        batch=(self._groups_of.get(r.particle_id) or [""])[-1],
@@ -8652,9 +8680,7 @@ class CalibrationWindow(QMainWindow):
         """
         if not self.catalog:
             return list(ids)
-        if not hasattr(self, "_key_index_cache") or self._key_index_cache[0] is not self.catalog.records:
-            self._key_index_cache = (self.catalog.records, self.catalog.key_index())
-        index = self._key_index_cache[1]
+        index = self.catalog.key_index()          # cached by the catalog until the particles change
         out = []
         for pid in ids:
             if pid in id_map:
@@ -8821,6 +8847,10 @@ class CalibrationWindow(QMainWindow):
         self.import_files([file], refresh=refresh)
 
     def import_files(self, files, refresh: bool = True) -> None:
+        with self._loading():
+            self._import_files(files, refresh)
+
+    def _import_files(self, files, refresh: bool = True) -> None:
         """Add MAT files to the dataset, scanning several at once (see default_scan_workers).
 
         The particle list is sorted, flags re-applied and stage positions attached once for
@@ -8840,13 +8870,12 @@ class CalibrationWindow(QMainWindow):
             self.catalog = ParticleCatalog(paths[0].parent, [])
             self.store = ParticleStore(paths[0].parent)
         workers = min(default_scan_workers(), len(paths))
-        self.statusBar().showMessage(f"Indexing {len(paths)} file(s), {workers} at a time…")
-        QApplication.processEvents()
+        self._pump(f"Indexing {len(paths)} file(s), {workers} at a time…")
         scanned = scan_files_parallel(
             paths, workers=workers,
             progress=lambda done, total: self.statusBar().showMessage(
                 f"Indexing {done}/{total} file(s), {workers} at a time…"),
-            poll=QApplication.processEvents)
+            poll=self._pump)
         added = False
         for path in paths:
             records = scanned.get(path)
@@ -8857,9 +8886,13 @@ class CalibrationWindow(QMainWindow):
                 else:
                     QMessageBox.warning(self, "MAT file", f"Unable to scan {path}: {exc}")
                 continue
-            for rec in records:
-                rec.source_file = str(path)  # absolute file identity across folders
+            name = str(path)                 # absolute file identity across folders
+            for rec in records:              # = rec.source_file = name, without the per-record __setattr__
+                values = rec.__dict__
+                values["source_file"] = name
+                values.pop("particle_id", None)
             self.catalog.records.extend(records)
+            self._pump(f"Loading particles: {len(self.catalog.records):,}…")
             self.sources.append(str(path))
             added = True
             if self.selection_file is None:
@@ -8868,15 +8901,18 @@ class CalibrationWindow(QMainWindow):
                 self.selection_file = path.parent / "calibration_selection.csv"
         if not added:
             return
+        self._pump(f"Sorting {len(self.catalog.records):,} particles…")
         self.catalog.records.sort(key=lambda r: (r.time_matlab, r.source_file, r.roi_index))
         self.catalog._by_id = {r.particle_id: r for r in self.catalog.records}
         self.catalog.records_changed()
+        self._pump("Attaching stage positions…" if self._restoring else None)
         if not self._restoring:
             removed = self._removed_flags_file()
             if removed is not None and removed.exists():
                 self.catalog.apply_selection_file(removed)      # decisions set aside when the file was removed
             if self.selection_file.exists():
-                self._last_match_report = self.catalog.apply_selection_file(self.selection_file)
+                self._pump("Matching saved flags…")
+                self._last_match_report = self.catalog.apply_selection_file(self.selection_file, poll=self._pump)
             apply_label_dimensions(self.catalog.records, self.labels)
             self.catalog.flags_changed()
             if self.selection_file.exists():
@@ -9158,6 +9194,9 @@ class CalibrationWindow(QMainWindow):
         """
         if hasattr(self, "_save_timer"):
             self._save_timer.stop()
+        if getattr(self, "_loading_depth", 0) and background:
+            self._save_timer.start()          # a load is under way: save once it has finished
+            return
         project = self._pending_project and self.project_file is not None
         flags = self._pending_flags or project
         self._pending_flags = self._pending_project = False
@@ -9327,8 +9366,16 @@ class CalibrationWindow(QMainWindow):
         self._last_filter_spec = spec
         mode = self.image_mode.currentData()
         records = self.catalog.records
-        self._base_indices = [i for i in self.catalog.filtered_indices(spec)
-                              if mode == "all" or records[i].is_full_frame == (mode == "full")]
+        self._pump("Applying filters…")
+        indices = self.catalog.filtered_indices(spec)
+        if mode == "all":
+            self._base_indices = indices
+        elif FAST_PATHS and indices:
+            wanted = self.catalog.full_frame_mask(mode == "full")
+            chosen = np.asarray(indices, dtype=np.int64)
+            self._base_indices = chosen[wanted[chosen]].tolist()
+        else:
+            self._base_indices = [i for i in indices if records[i].is_full_frame == (mode == "full")]
         self._session_of = None
         self._illum_ref_cache = None
         if hasattr(self, "cpi_detected"):

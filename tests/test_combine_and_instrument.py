@@ -39,7 +39,7 @@ def test_combine_stacks_tables_with_project_and_instrument(tmp_path):
         rows = list(csv.DictReader(h))
     assert list(rows[0])[:3] == ["project", "cpi_type", "cpi_id"]
     assert (rows[0]["project"], rows[0]["cpi_type"], rows[0]["cpi_id"]) == ("beads_2021", "CPI-3V", "s/n 12")
-    assert (rows[1]["project"], rows[1]["cpi_type"], rows[1]["local_illum"]) == ("ice_2002", "CPI 1.0", "150")
+    assert (rows[1]["project"], rows[1]["cpi_type"], rows[1]["local_illum"]) == ("ice_2002", "old-format files (model not set)", "150")   # only the file format is known
     assert rows[0]["local_illum"] == "" and rows[1]["d_signed_plane"] == ""
 
 
