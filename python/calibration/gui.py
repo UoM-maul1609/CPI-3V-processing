@@ -1332,7 +1332,8 @@ class CalibrationWindow(QMainWindow):
         self._compact_combos()
         self._wrap_toolbar_rows()
 
-    _ROW_WIDGETS = (QLabel, QPushButton, QToolButton, QComboBox, QCheckBox)
+    _ROW_WIDGETS = (QLabel, QPushButton, QToolButton, QComboBox, QCheckBox, QDateTimeEdit, QLineEdit,
+                    QSpinBox, QDoubleSpinBox)
 
     def _wrap_toolbar_rows(self):
         """Rows of buttons, drop-downs and labels in the selection bar and the plots tab wrap onto a
@@ -1342,7 +1343,9 @@ class CalibrationWindow(QMainWindow):
                 return False
             for i in range(layout.count()):
                 item = layout.itemAt(i)
-                if item.widget() is not None and not isinstance(item.widget(), self._ROW_WIDGETS):
+                widget = item.widget()
+                if widget is not None and not isinstance(widget, self._ROW_WIDGETS) \
+                        and type(widget) is not QWidget:          # a plain QWidget = a small group kept together
                     return False
                 if item.layout() is not None:
                     return False
@@ -1598,8 +1601,29 @@ class CalibrationWindow(QMainWindow):
                                          "track), then click: fits how its camera position moves per mm of "
                                          "stage X and Z. Stored for the active time window (or for all times "
                                          "when none is active)."))
+        self.xy_drift_scope = QComboBox()
+        self.xy_drift_scope.addItem("for the selection's time window", "window")
+        self.xy_drift_scope.addItem("for the period From–To", "period")
+        self.xy_drift_scope.addItem("for all times", "all")
+        self.xy_drift_scope.setToolTip("Which images an estimated drift applies to. A From–To period wins over "
+                                       "a time window, which wins over 'all times'.")
+        drift_row.addWidget(self.xy_drift_scope)
+        self.xy_drift_from = QDateTimeEdit()
+        self.xy_drift_from.setDisplayFormat("dd MMM HH:mm:ss")
+        self.xy_drift_from.setToolTip("Start of the drift period (filled in from the selection when empty)")
+        self.xy_drift_to = QDateTimeEdit()
+        self.xy_drift_to.setDisplayFormat("dd MMM HH:mm:ss")
+        self.xy_drift_to.setToolTip("End of the drift period")
+        for text, edit in (("From", self.xy_drift_from), ("To", self.xy_drift_to)):
+            pair = QWidget()                     # label and box wrap together
+            pair_layout = QHBoxLayout(pair)
+            pair_layout.setContentsMargins(0, 0, 0, 0)
+            pair_layout.setSpacing(3)
+            pair_layout.addWidget(QLabel(text))
+            pair_layout.addWidget(edit)
+            drift_row.addWidget(pair)
         drift_row.addWidget(self._button("Clear", self.clear_xy_drift, None,
-                                         "Forget the drift of the active time window (all times if none)"))
+                                         "Forget the drift for the chosen scope (window / period / all times)"))
         self.xy_drift_label = QLabel("")
         self.xy_drift_label.setObjectName("hint")
         drift_row.addWidget(self.xy_drift_label, 1)
@@ -3551,6 +3575,9 @@ class CalibrationWindow(QMainWindow):
         self.active_time_window = window["name"]
         self._restore_date(self.time_low, window["start"])
         self._restore_date(self.time_high, window["end"])
+        if hasattr(self, "xy_drift_from"):               # a drift period starts as this window
+            self._restore_date(self.xy_drift_from, str(window["start"]).replace("T", " ")[:19])
+            self._restore_date(self.xy_drift_to, str(window["end"]).replace("T", " ")[:19])
         self.time_filter_checkbox.setChecked(True)
         self.apply_filters()
         note = ""
@@ -4272,6 +4299,9 @@ class CalibrationWindow(QMainWindow):
                 except ValueError:
                     continue
                 out.append((t0, t1, self.xy_drift[w["name"]]))
+        for key, model in self.xy_drift.items():           # From–To periods last: they win
+            if key.startswith("period:") and "t0" in model and "t1" in model:
+                out.append((model["t0"], model["t1"], model))
         return out
 
     def _xy_adjusting(self):
@@ -4331,10 +4361,29 @@ class CalibrationWindow(QMainWindow):
         ry = img[:, 1] - design @ coef_y
         after = float(np.sqrt(np.mean(rx ** 2 + ry ** 2)))
         spread = float(np.sqrt(np.mean((img[:, 0] - img[:, 0].mean()) ** 2 + (img[:, 1] - img[:, 1].mean()) ** 2)))
+        scope = self.xy_drift_scope.currentData()
+        times = [r.time_matlab for r in chosen]
+        middle = float(np.median(times))
+        if scope == "period":
+            t0, t1 = self._drift_period(times)
+            if t0 is None:
+                return
+            model.update(t0=t0, t1=t1)
+            key = f"period:{t0:.8f}-{t1:.8f}"
+            for old in [k for k in self.xy_drift if k.startswith("period:")]:
+                m = self.xy_drift[old]
+                if abs(m.get("t0", -1) - t0) < 1e-8 and abs(m.get("t1", -1) - t1) < 1e-8:
+                    del self.xy_drift[old]
+            self.xy_drift[key] = model
+            self.xy_adjust_cb.setChecked(True)
+            self._update_drift_label()
+            self.save_project_if_open()
+            self._redraw_plots()
+            self._toast(f"Drift for {self._period_text(t0, t1)} from {len(pos)} stage positions.", 9000)
+            return
         # Store it for the time window the selected images fall in (else the active one, else all times).
-        middle = float(np.median([r.time_matlab for r in chosen]))
-        key = self.active_time_window or ""
-        for w in self.time_windows or []:
+        key = "" if scope == "all" else (self.active_time_window or "")
+        for w in (self.time_windows or []) if scope == "window" else []:
             try:
                 t0 = datetime_to_matlab_datenum(datetime.fromisoformat(str(w["start"]).replace("T", " ")))
                 t1 = datetime_to_matlab_datenum(datetime.fromisoformat(str(w["end"]).replace("T", " ")))
@@ -4351,18 +4400,50 @@ class CalibrationWindow(QMainWindow):
         self._toast(f"Drift for {key or 'all times'} from {len(pos)} stage positions: the particle's camera "
                     f"position spread {spread:.0f} px; after correction {after:.1f} px.", 12000)
 
+    def _drift_period(self, times=()):
+        """(t0, t1) from the From/To boxes; empty boxes (From = To) take the selection's time span."""
+        t0 = datetime_to_matlab_datenum(self.xy_drift_from.dateTime().toPython())
+        t1 = datetime_to_matlab_datenum(self.xy_drift_to.dateTime().toPython())
+        if not t1 > t0 and len(times):
+            t0, t1 = float(min(times)), float(max(times)) + 1e-6
+            self.xy_drift_from.setDateTime(QDateTime(matlab_datenum_to_datetime(t0)))
+            self.xy_drift_to.setDateTime(QDateTime(matlab_datenum_to_datetime(t1)))
+        if not t1 > t0:
+            QMessageBox.information(self, "Drift", "Set the From–To period first (To must be after From).")
+            return None, None
+        return t0, t1
+
+    @staticmethod
+    def _period_text(t0, t1):
+        a, b = matlab_datenum_to_datetime(t0), matlab_datenum_to_datetime(t1)
+        return f"{a:%d %b %H:%M:%S}–{b:%H:%M:%S}" if a.date() == b.date() else f"{a:%d %b %H:%M}–{b:%d %b %H:%M}"
+
     def clear_xy_drift(self):
-        key = self.active_time_window or ""
-        if key in self.xy_drift:
-            del self.xy_drift[key]
-        elif not self.active_time_window:
-            self.xy_drift.clear()
+        scope = self.xy_drift_scope.currentData()
+        if scope == "period":
+            t0 = datetime_to_matlab_datenum(self.xy_drift_from.dateTime().toPython())
+            t1 = datetime_to_matlab_datenum(self.xy_drift_to.dateTime().toPython())
+            for key in [k for k, m in self.xy_drift.items() if k.startswith("period:")
+                        and m.get("t0", 0) < t1 and m.get("t1", 0) > t0]:   # every period overlapping From–To
+                del self.xy_drift[key]
+        elif scope == "all":
+            self.xy_drift.pop("", None)
+        else:
+            self.xy_drift.pop(self.active_time_window or "", None)
         self._update_drift_label()
         self.save_project_if_open()
         self._redraw_plots()
 
     def _update_drift_label(self):
         if not hasattr(self, "xy_drift_label"):
+            return
+        periods = [m for k, m in self.xy_drift.items() if k.startswith("period:")]
+        if periods:
+            names = [self._period_text(m["t0"], m["t1"]) for m in sorted(periods, key=lambda m: m["t0"])]
+            names += [k for k in self.xy_drift if k and not k.startswith("period:")]
+            names += ["all times"] if "" in self.xy_drift else []
+            self.xy_drift_label.setText("drift set for: " + ", ".join(names[:4]) + (" …" if len(names) > 4 else ""))
+            self.xy_drift_label.setToolTip("\n".join(names))
             return
         key = self.active_time_window or ""
         m = self.xy_drift.get(key) or (self.xy_drift.get("") if key else None)
