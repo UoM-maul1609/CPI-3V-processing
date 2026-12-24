@@ -1221,6 +1221,7 @@ class CalibrationWindow(QMainWindow):
         self.redo_stack = []
         self._base_indices: list[int] = []
         self.xy_drift = {}
+        self.xy_geom = {"on": False, "k": 1.0}
         self.filtered: list[int] = []  # the browse list (gallery + particle viewer)
         self._filtered_pos: dict[str, int] = {}
         self.cursor = 0
@@ -1601,8 +1602,22 @@ class CalibrationWindow(QMainWindow):
                                          "track), then click: fits how its camera position moves per mm of "
                                          "stage X and Z. Stored for the active time window (or for all times "
                                          "when none is active)."))
+        self.xy_drift_model = QComboBox()
+        self.xy_drift_model.addItem("fitted shift", "fitted")
+        self.xy_drift_model.addItem("stage geometry", "geometry")
+        self.xy_drift_model.setToolTip(
+            "Fitted shift: camera shift per mm of stage X and Z, fitted to one selected track (per window or "
+            "period).\nStage geometry: the stage's movement along the object plane (perpendicular to the normal "
+            "θ on the Best focus tab) moves particles across camera X by that distance ÷ the pixel size; "
+            "movement along the normal moves nothing. Applies to all images. 'Estimate' then fits only the "
+            "scale k (≈ ±1 if θ and the pixel size are right).")
+        self.xy_drift_model.currentIndexChanged.connect(
+            lambda _: (self.xy_geom.update(on=self.xy_drift_model.currentData() == "geometry"),
+                       self._update_drift_label(), self._redraw_plots(), self.save_project_if_open()))
+        drift_row.addWidget(self.xy_drift_model)
         self.xy_drift_scope = QComboBox()
         self.xy_drift_scope.addItem("for the selection's time window", "window")
+        self.xy_drift_scope.addItem("for the time range in Filters", "filters")
         self.xy_drift_scope.addItem("for the period From–To", "period")
         self.xy_drift_scope.addItem("for all times", "all")
         self.xy_drift_scope.setToolTip("Which images an estimated drift applies to. A From–To period wins over "
@@ -4305,11 +4320,40 @@ class CalibrationWindow(QMainWindow):
         return out
 
     def _xy_adjusting(self):
-        return bool(getattr(self, "xy_drift", None)) and hasattr(self, "xy_adjust_cb") and self.xy_adjust_cb.isChecked()
+        if not (hasattr(self, "xy_adjust_cb") and self.xy_adjust_cb.isChecked()):
+            return False
+        return bool(getattr(self, "xy_drift", None)) or bool(getattr(self, "xy_geom", {}).get("on"))
+
+    def _pixel_um(self):
+        cached = getattr(self, "_pixel_cache", None)
+        key = self.catalog._records_key() if self.catalog else None
+        if cached is None or cached[0] != key:
+            values = [r.pixel_um for r in (self.catalog.records[::max(1, len(self.catalog.records) // 2000)]
+                                           if self.catalog else [])]
+            cached = (key, float(np.median(values)) if values else 2.3)
+            self._pixel_cache = cached
+        return cached[1]
+
+    def _in_plane_mm(self, stage_x, stage_z):
+        """Stage movement along the object plane (perpendicular to the normal θ), from a fixed origin."""
+        theta = math.radians(self.plane_normal.value())
+        origin = self.xy_geom.get("origin")
+        if origin is None:
+            ok = np.isfinite(stage_x) & np.isfinite(stage_z)
+            origin = (float(np.median(stage_x[ok])), float(np.median(stage_z[ok]))) if ok.any() else (0.0, 0.0)
+            self.xy_geom["origin"] = origin
+        return -(stage_x - origin[0]) * math.sin(theta) + (stage_z - origin[1]) * math.cos(theta)
 
     def _correct_xy(self, xs, ys, stage_x, stage_z, times):
         """Apply the drift model to arrays of raw camera positions (no stage position: left as is)."""
         xs, ys = np.array(xs, float), np.array(ys, float)
+        if self.xy_geom.get("on"):
+            stage_x, stage_z = np.asarray(stage_x, float), np.asarray(stage_z, float)
+            ok = np.isfinite(stage_x) & np.isfinite(stage_z)
+            if ok.any():
+                shift = self.xy_geom.get("k", 1.0) * self._in_plane_mm(stage_x[ok], stage_z[ok]) * 1000.0 / self._pixel_um()
+                xs[ok] -= shift
+            return xs, ys
         coeffs = np.full(len(xs), -1, dtype=np.int64)
         models = []
         default = self.xy_drift.get("")
@@ -4351,6 +4395,24 @@ class CalibrationWindow(QMainWindow):
             return
         pos = np.array(list(steps), float)
         img = np.array([np.median(np.array(v), axis=0) for v in steps.values()], float)
+        if self.xy_geom.get("on"):
+            along = self._in_plane_mm(pos[:, 0], pos[:, 1]) * 1000.0 / self._pixel_um()
+            if np.ptp(along) < 1.0:
+                QMessageBox.information(self, "Drift", "These stage positions hardly move along the object plane, "
+                                        "so the scale can't be fitted from them. With θ right, the geometry "
+                                        "already predicts no shift for them: k is left as it is.")
+                return
+            a = along - along.mean()
+            k = float((a * (img[:, 0] - img[:, 0].mean())).sum() / (a * a).sum())
+            residual = float(np.sqrt(np.mean((img[:, 0] - img[:, 0].mean() - k * a) ** 2)))
+            self.xy_geom["k"] = k
+            self.xy_adjust_cb.setChecked(True)
+            self._update_drift_label()
+            self.save_project_if_open()
+            self._redraw_plots()
+            self._toast(f"Stage geometry: scale k = {k:+.3f} (±1 expected if θ and the pixel size are right); "
+                        f"left-over camera-X scatter {residual:.1f} px.", 12000)
+            return
         x0, z0 = float(np.median(pos[:, 0])), float(np.median(pos[:, 1]))
         design = np.column_stack([np.ones(len(pos)), pos[:, 0] - x0, pos[:, 1] - z0])
         coef_x = np.linalg.lstsq(design, img[:, 0], rcond=None)[0]
@@ -4364,8 +4426,8 @@ class CalibrationWindow(QMainWindow):
         scope = self.xy_drift_scope.currentData()
         times = [r.time_matlab for r in chosen]
         middle = float(np.median(times))
-        if scope == "period":
-            t0, t1 = self._drift_period(times)
+        if scope in ("period", "filters"):
+            t0, t1 = self._drift_period(times) if scope == "period" else self._filters_period()
             if t0 is None:
                 return
             model.update(t0=t0, t1=t1)
@@ -4400,6 +4462,19 @@ class CalibrationWindow(QMainWindow):
         self._toast(f"Drift for {key or 'all times'} from {len(pos)} stage positions: the particle's camera "
                     f"position spread {spread:.0f} px; after correction {after:.1f} px.", 12000)
 
+    def _filters_period(self):
+        """(t0, t1) of the Filters tab's time range, when it is switched on."""
+        try:
+            t0 = self._read_time(self.time_low) if self.time_filter_checkbox.isChecked() else None
+            t1 = self._read_time(self.time_high) if self.time_filter_checkbox.isChecked() else None
+        except ValueError:
+            t0 = t1 = None
+        if t0 is None or t1 is None or not t1 > t0:
+            QMessageBox.information(self, "Drift", "Switch on a time range in Filters first (tick Time window and "
+                                    "set From and To), or pick a time window.")
+            return None, None
+        return t0, t1
+
     def _drift_period(self, times=()):
         """(t0, t1) from the From/To boxes; empty boxes (From = To) take the selection's time span."""
         t0 = datetime_to_matlab_datenum(self.xy_drift_from.dateTime().toPython())
@@ -4420,9 +4495,14 @@ class CalibrationWindow(QMainWindow):
 
     def clear_xy_drift(self):
         scope = self.xy_drift_scope.currentData()
-        if scope == "period":
-            t0 = datetime_to_matlab_datenum(self.xy_drift_from.dateTime().toPython())
-            t1 = datetime_to_matlab_datenum(self.xy_drift_to.dateTime().toPython())
+        if scope in ("period", "filters"):
+            if scope == "filters":
+                t0, t1 = self._filters_period()
+                if t0 is None:
+                    return
+            else:
+                t0 = datetime_to_matlab_datenum(self.xy_drift_from.dateTime().toPython())
+                t1 = datetime_to_matlab_datenum(self.xy_drift_to.dateTime().toPython())
             for key in [k for k, m in self.xy_drift.items() if k.startswith("period:")
                         and m.get("t0", 0) < t1 and m.get("t1", 0) > t0]:   # every period overlapping From–To
                 del self.xy_drift[key]
@@ -4436,6 +4516,10 @@ class CalibrationWindow(QMainWindow):
 
     def _update_drift_label(self):
         if not hasattr(self, "xy_drift_label"):
+            return
+        if getattr(self, "xy_geom", {}).get("on"):
+            self.xy_drift_label.setText(f"stage geometry: θ = {self.plane_normal.value():g}°, "
+                                        f"k = {self.xy_geom.get('k', 1.0):+.3f}, {self._pixel_um():g} µm/px")
             return
         periods = [m for k, m in self.xy_drift.items() if k.startswith("period:")]
         if periods:
@@ -8643,6 +8727,7 @@ class CalibrationWindow(QMainWindow):
         self.merged_from = []
         self.time_windows = []
         self.xy_drift = {}
+        self.xy_geom = {"on": False, "k": 1.0}
         self.active_time_window = None
         if hasattr(self, "window_list"):
             self._refresh_time_windows()
@@ -8857,8 +8942,13 @@ class CalibrationWindow(QMainWindow):
         self.colour_value.setEnabled(self.colour_value_cb.isChecked())
         self.colour_by.setEnabled(not self.colour_value_cb.isChecked())
         self.xy_drift = {str(k): dict(v) for k, v in (config.get("xy_drift") or {}).items() if isinstance(v, dict)}
+        geom = config.get("xy_geom") or {}
+        self.xy_geom = {"on": bool(geom.get("on")), "k": float(geom.get("k", 1.0))}
+        self.xy_drift_model.blockSignals(True)
+        self.xy_drift_model.setCurrentIndex(1 if self.xy_geom["on"] else 0)
+        self.xy_drift_model.blockSignals(False)
         self.xy_adjust_cb.blockSignals(True)
-        self.xy_adjust_cb.setChecked(bool(config.get("xy_drift_on")) and bool(self.xy_drift))
+        self.xy_adjust_cb.setChecked(bool(config.get("xy_drift_on")) and (bool(self.xy_drift) or self.xy_geom["on"]))
         self.xy_adjust_cb.blockSignals(False)
         self._update_drift_label()
         shown = config.get("show_status")
@@ -8996,6 +9086,7 @@ class CalibrationWindow(QMainWindow):
                   "merged_from": list(getattr(self, "merged_from", []) or []),
                   "time_windows": self.time_windows, "active_time_window": self.active_time_window,
                   "xy_drift": self.xy_drift,
+                  "xy_geom": {k: v for k, v in self.xy_geom.items() if k != "origin"},
                   "xy_drift_on": bool(getattr(self, "xy_adjust_cb", None) and self.xy_adjust_cb.isChecked())}
         return config
 
