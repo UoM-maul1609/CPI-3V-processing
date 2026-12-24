@@ -62,7 +62,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QPlainTextEdit, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStatusBar, QTabWidget,
-    QToolButton, QVBoxLayout, QWidget, QWidgetAction,
+    QToolButton, QVBoxLayout, QWidget, QWidgetAction, QLayout, QWidgetItem,
 )
 
 try:
@@ -123,7 +123,8 @@ CURRENT_COLOUR = "#f08c00"
 MEDIAN_COLOUR = "#13294b"
 
 METRICS = (("focus", "Focus"), ("focus_norm", "Focus ÷ local illumination"), ("length", "Length [µm]"),
-           ("width", "Width [µm]"), ("ratio", "Measured / actual length"), ("roundness", "Roundness"),
+           ("width", "Width [µm]"), ("aspect", "Aspect ratio: length / width"),
+           ("ratio", "Measured / actual length"), ("roundness", "Roundness"),
            ("illum", "Local illumination (ROI edge)"), ("focus_T", "Focus on transmittance (new edge method)"),
            ("deq", "CPI equivalent-area diameter [µm] (new edge method)"),
            ("shadow_deq", "Shadow-circle diameter [µm] (additional processing measure)"),
@@ -1219,6 +1220,7 @@ class CalibrationWindow(QMainWindow):
         self.undo_stack = []
         self.redo_stack = []
         self._base_indices: list[int] = []
+        self.xy_drift = {}
         self.filtered: list[int] = []  # the browse list (gallery + particle viewer)
         self._filtered_pos: dict[str, int] = {}
         self.cursor = 0
@@ -1304,7 +1306,11 @@ class CalibrationWindow(QMainWindow):
         self.gallery_panel = self._build_gallery_tab()
         self.particle_tab = self._build_particle_tab()
         self.surface_tab = self._build_surface_tab()
-        self.edge_tab = self._build_edge_tab()
+        self.edge_page = self._build_edge_tab()
+        self.edge_tab = QScrollArea()           # the (hidden) edge lab is wide: let it scroll, not widen the window
+        self.edge_tab.setWidget(self.edge_page)
+        self.edge_tab.setWidgetResizable(True)
+        self.edge_tab.setFrameShape(QFrame.NoFrame)
         self.viewer_tabs.addTab(self.select_tab, "①  Select on plots")
         self.viewer_tabs.addTab(self.gallery_panel, "②  Gallery")
         self.viewer_tabs.addTab(self.particle_tab, "③  Particle")
@@ -1323,6 +1329,105 @@ class CalibrationWindow(QMainWindow):
         splitter.setSizes([1110, 390])
         outer.addWidget(splitter, 1)
         self.setCentralWidget(central)
+        self._compact_combos()
+        self._wrap_toolbar_rows()
+
+    _ROW_WIDGETS = (QLabel, QPushButton, QToolButton, QComboBox, QCheckBox)
+
+    def _wrap_toolbar_rows(self):
+        """Rows of buttons, drop-downs and labels in the selection bar and the plots tab wrap onto a
+        second line when the window is narrow, instead of forcing it wider than the screen."""
+        def toolbar_like(layout):
+            if not isinstance(layout, QHBoxLayout) or layout.count() < 3:
+                return False
+            for i in range(layout.count()):
+                item = layout.itemAt(i)
+                if item.widget() is not None and not isinstance(item.widget(), self._ROW_WIDGETS):
+                    return False
+                if item.layout() is not None:
+                    return False
+            return True
+
+        def convert(layout):
+            flow = FlowLayout(spacing=max(2, layout.spacing()))
+            while layout.count():
+                item = layout.takeAt(0)
+                if item.widget() is not None:
+                    flow.addWidget(item.widget())
+            return flow
+
+        def visit(layout, limit=380):
+            for i in range(layout.count()):
+                item = layout.itemAt(i)
+                sub = item.layout()
+                widget = item.widget()
+                if sub is not None:
+                    if toolbar_like(sub) and sub.minimumSize().width() > limit:
+                        holder = QWidget()
+                        holder.setLayout(convert(sub))
+                        holder.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+                        layout.takeAt(i)
+                        layout.insertWidget(i, holder) if hasattr(layout, "insertWidget") else layout.addWidget(holder)
+                    else:
+                        visit(sub, limit)
+                elif widget is not None and widget.layout() is not None and not isinstance(widget, QScrollArea):
+                    own = widget.layout()
+                    if toolbar_like(own) and own.minimumSize().width() > limit:
+                        flow = convert(own)
+                        QWidget().setLayout(own)            # detach the old row layout
+                        widget.setLayout(flow)
+                    else:
+                        visit(own, limit)
+        for root in (self.centralWidget(), getattr(self, "select_tab", None), getattr(self, "gallery_panel", None),
+                     getattr(self, "particle_tab", None)):
+            if root is not None and root.layout() is not None:
+                visit(root.layout())
+        if hasattr(self, "control_tabs"):
+            for k in range(self.control_tabs.count()):
+                page = self.control_tabs.widget(k)
+                page = page.widget() if isinstance(page, QScrollArea) else page
+                if page is not None and page.layout() is not None:
+                    visit(page.layout(), limit=250)
+        for splitter in self.centralWidget().findChildren(QSplitter):
+            for k in range(splitter.count()):
+                child = splitter.widget(k)
+                if child.layout() is not None:
+                    visit(child.layout())
+
+    def _compact_combos(self):
+        """Drop-downs size to about 14 characters instead of their longest item, so the window can
+        shrink to the screen; the open list is still wide enough to read every item."""
+        for combo in self.findChildren(QComboBox):
+            grows = combo.sizeAdjustPolicy() == QComboBox.SizeAdjustPolicy.AdjustToContents
+            if combo.count() and combo.minimumSizeHint().width() <= 170 and not grows:
+                continue
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(14)
+            view = combo.view()
+            view.setMinimumWidth(min(700, view.sizeHintForColumn(0) + 40))   # the open list shows whole items
+            combo.setMinimumWidth(140)       # an explicit minimum: the layout may shrink the box to this
+            if not combo.toolTip():
+                combo.setToolTip("")
+            combo.currentTextChanged.connect(lambda text, c=combo: c.setToolTip(text) if len(text) > 14 else None)
+
+    def _collapsible_header(self, title, body, expanded=False):
+        """A small ▸/▾ button that shows or hides ``body`` (collapsed by default, to save height)."""
+        toggle = QToolButton()
+        toggle.setText(title)
+        toggle.setCheckable(True)
+        toggle.setChecked(expanded)
+        toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        toggle.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        toggle.setAutoRaise(True)
+
+        def show(on):
+            body.setVisible(on)
+            toggle.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+        toggle.toggled.connect(show)
+        if isinstance(body, QGroupBox):
+            body.setTitle("")
+        body.setVisible(expanded)
+        return toggle
 
     def _button(self, text, slot, role=None, tip=None):
         button = QPushButton(text)
@@ -1456,9 +1561,49 @@ class CalibrationWindow(QMainWindow):
         self.colour_by.addItem("Local illumination", "illum")
         self.colour_by.addItem("Batch Xbest (slide tilt)", "ref_x")
         self.colour_by.addItem("Batch Zbest (slide tilt)", "ref_z")
+        self.colour_by.setToolTip("Colour the points by status, label, position or batch X/Z")
         self.colour_by.currentIndexChanged.connect(lambda _: self._redraw_plots())
         head.addWidget(self.colour_by)
         camera_layout.addLayout(head)
+        value_row = QHBoxLayout()
+        self.colour_value_cb = QCheckBox("Colour by value")
+        self.colour_value_cb.setToolTip("Colour the points on all three plots by one of the plot values, with a "
+                                        "colour bar (2–98 % range). Untick to go back to the colouring on the left.")
+        self.colour_value = QComboBox()
+        for key, text in METRICS:
+            self.colour_value.addItem(text, key)
+        self.colour_value.setEnabled(False)
+
+        def value_toggled(on):
+            self.colour_value.setEnabled(on)
+            self.colour_by.setEnabled(not on)
+            self._redraw_plots()
+        self.colour_value_cb.toggled.connect(value_toggled)
+        self.colour_value.currentIndexChanged.connect(
+            lambda _: self._redraw_plots() if self.colour_value_cb.isChecked() else None)
+        value_row.addWidget(self.colour_value_cb)
+        value_row.addWidget(self.colour_value)
+        value_row.addStretch(1)
+        camera_layout.addLayout(value_row)
+        drift_row = QHBoxLayout()
+        self.xy_adjust_cb = QCheckBox("Drift-corrected X–Y")
+        self.xy_adjust_cb.setToolTip(
+            "Take out the image shift that comes with the stage moving: each particle is drawn at its camera "
+            "position minus (shift per mm of stage X and Z) × (its stage position − the reference position). "
+            "Boxes select in these corrected positions. Filters on Image x/y still use the raw positions.")
+        self.xy_adjust_cb.toggled.connect(lambda _on: (self._redraw_plots(), self.save_project_if_open()))
+        drift_row.addWidget(self.xy_adjust_cb)
+        drift_row.addWidget(self._button("Estimate drift from selection", self.estimate_xy_drift, None,
+                                         "Select ONE particle's images across the scan (e.g. box one bead "
+                                         "track), then click: fits how its camera position moves per mm of "
+                                         "stage X and Z. Stored for the active time window (or for all times "
+                                         "when none is active)."))
+        drift_row.addWidget(self._button("Clear", self.clear_xy_drift, None,
+                                         "Forget the drift of the active time window (all times if none)"))
+        self.xy_drift_label = QLabel("")
+        self.xy_drift_label.setObjectName("hint")
+        drift_row.addWidget(self.xy_drift_label, 1)
+        camera_layout.addLayout(drift_row)
         self.spatial_figure = Figure(figsize=(5, 5), constrained_layout=True)
         self.spatial_axes = self.spatial_figure.add_subplot(111)
         self.spatial_canvas = LiveSelectionCanvas(self.spatial_figure, [self.spatial_axes], "camera")
@@ -2931,6 +3076,9 @@ class CalibrationWindow(QMainWindow):
         self.current_thumb.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.current_thumb)
         self.current_label = QLabel("No particle")
+        # Long particle descriptions must not force the window wider: the label shrinks (clipping its end).
+        self.current_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.current_label.setMinimumWidth(120)
         self.current_label.setTextFormat(Qt.RichText)
         layout.addWidget(self.current_label, 1)
         layout.addWidget(self._button("Open in viewer ⤢", self.open_current, None, "Show this particle large (Enter)"))
@@ -3004,10 +3152,13 @@ class CalibrationWindow(QMainWindow):
         grid.addWidget(self.cpi_detected, 2, 0, 1, 2)
         self.cpi_type.currentIndexChanged.connect(lambda _: self._instrument_changed())
         self.cpi_id.editingFinished.connect(self._instrument_changed)
+        self.instrument_toggle = self._collapsible_header("Instrument", instrument)
+        page.addWidget(self.instrument_toggle)
         page.addWidget(instrument)
         progress = QGroupBox("Progress (all loaded particles)")
         grid = QGridLayout(progress)
         grid.setHorizontalSpacing(4)
+        grid.setVerticalSpacing(1)
         self.count_labels = {}
         rows = (("undecided", "● Unreviewed", STATUS_COLOUR["undecided"]),
                 ("keep", "● Accepted", STATUS_COLOUR["keep"]),
@@ -3026,12 +3177,14 @@ class CalibrationWindow(QMainWindow):
                 small = self._button("Select", lambda _=False, k=key: self.select_group(k), None,
                                      "Make these particles the selection")
                 small.setMaximumWidth(64)
+                small.setStyleSheet("padding: 1px 6px;")
                 grid.addWidget(small, row, 2)
             browse_key = {"selected": "selection"}.get(key, key)
             if browse_key != "committed":
                 small = self._button("Browse", lambda _=False, k=browse_key: self.browse_group(k), None,
                                      "Show these particles in the gallery")
                 small.setMaximumWidth(68)
+                small.setStyleSheet("padding: 1px 6px;")
                 grid.addWidget(small, row, 3)
         self.progress_bar = QLabel()
         self.progress_bar.setTextFormat(Qt.RichText)
@@ -3056,12 +3209,27 @@ class CalibrationWindow(QMainWindow):
         text.setWordWrap(True)
         text.setTextFormat(Qt.RichText)
         how.addWidget(text)
+        toggle = QToolButton()
+        toggle.setText("How it works")
+        toggle.setCheckable(True)
+        toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        toggle.setArrowType(Qt.RightArrow)
+        toggle.setAutoRaise(True)
+        toggle.setToolTip("Show or hide the short guide")
+
+        def show_howto(on):
+            howto.setVisible(on)
+            toggle.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+        toggle.toggled.connect(show_howto)
+        howto.setTitle("")
+        howto.setVisible(False)                 # collapsed by default, so the tab fits on the screen
+        page.addWidget(toggle)
         page.addWidget(howto)
 
         history = QGroupBox("Flag history")
         hist = QVBoxLayout(history)
         self.batch_list = QListWidget()
-        self.batch_list.setMinimumHeight(90)
+        self.batch_list.setMinimumHeight(60)
         self.batch_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.batch_list.setToolTip("Click a batch to show it; Ctrl/⌘- or Shift-click to show several together. "
                                    "Select batch and Change label act on all chosen batches.")
@@ -3076,29 +3244,34 @@ class CalibrationWindow(QMainWindow):
         row.addWidget(self._button("Undo batch…", self.remove_classified_batch, "neutral",
                                    "Return this batch's particles to unreviewed (unless changed since)"))
         hist.addLayout(row)
-        hist.addWidget(self._button("Export selected batch(es) to NetCDF…", self.export_batches_netcdf,
+        more_tools = QWidget()
+        more = QVBoxLayout(more_tools)
+        more.setContentsMargins(0, 0, 0, 0)
+        more.addWidget(self._button("Export selected batch(es) to NetCDF…", self.export_batches_netcdf,
                                     None, "Export original ROIs and matching saved backgrounds, label true lengths, "
                                     "stage X/Z and signed object-plane distance. Read-only; Ctrl/Shift for several batches."))
-        hist.addWidget(self._button("Plot transmission profiles from selected batches…", self.open_transmission_profiles,
+        more.addWidget(self._button("Plot transmission profiles from selected batches…", self.open_transmission_profiles,
                                     None, "Aligned profiles along maximum Feret; mean by label class, x/L_true option; accepted only."))
         tool_row = QHBoxLayout()
         tool_row.addWidget(self._button("Minimum transmission vs defocus…",
                                         lambda: self.open_transmission_profiles(initial_mode="contrast"),
                                         None, "Contrast calibration against signed d or Zd with threshold and CSV export."))
-        hist.addLayout(tool_row)
+        more.addLayout(tool_row)
         row = QHBoxLayout()
         row.addWidget(self._button("Save Xbest/Zbest to batch", self.save_batch_reference, "primary",
                                    "Give this batch its own best focus: the Xbest/Zbest currently in the "
                                    "Best focus tab. Later batches without their own X/Z inherit it."))
         row.addWidget(self._button("Clear", self.clear_batch_reference, None,
                                    "Remove the batch's own X/Z; it then borrows from the nearest calibrated batch"))
-        row.addWidget(self._button("Test edges →", self._open_edge_batch, None,
-                                   "Compare edge algorithms on all selected batches (Ctrl/Shift-click); "
-                                   "no measurements are saved"))
         hist.addLayout(row)
-        hist.addWidget(self._button("Set batch X/Z from their focus peaks (d = 0 at max focus)…", self.fill_batch_references,
+        more.addWidget(self._button("Test edges →", self._open_edge_batch, None,
+                                    "Compare edge algorithms on all selected batches (Ctrl/Shift-click); "
+                                    "no measurements are saved"))
+        more.addWidget(self._button("Set batch X/Z from their focus peaks (d = 0 at max focus)…", self.fill_batch_references,
                                     None, "For accepted batches with no Xbest/Zbest yet (e.g. from an older "
                                     "project): use each batch's own median focus peak"))
+        hist.addWidget(self._collapsible_header("More batch tools", more_tools))
+        hist.addWidget(more_tools)
         self.batch_ref_label = QLabel("")
         self.batch_ref_label.setWordWrap(True)
         self.batch_ref_label.setTextFormat(Qt.RichText)
@@ -3340,7 +3513,9 @@ class CalibrationWindow(QMainWindow):
         return out
 
     def _refresh_time_windows(self):
-        times = np.array([r.time_matlab for r in self.catalog.records], float) if self.catalog else np.array([])
+        self._update_drift_label()
+        times = (self.catalog.times().copy() if FAST_PATHS else
+                 np.array([r.time_matlab for r in self.catalog.records], float)) if self.catalog else np.array([])
         self.window_list.clear()
         for w in self.time_windows:
             try:
@@ -3897,6 +4072,9 @@ class CalibrationWindow(QMainWindow):
             return record.length_um
         if metric == "width":
             return record.width_um
+        if metric == "aspect":
+            return (record.length_um / record.width_um
+                    if math.isfinite(record.width_um) and record.width_um > 0 else float("nan"))
         if metric == "roundness":
             return record.roundness
         if metric == "ratio":
@@ -4081,10 +4259,124 @@ class CalibrationWindow(QMainWindow):
         if hasattr(self, "timeline_label"):
             self._refresh_timeline()
 
+    # ---- drift-corrected camera positions -------------------------------------------------
+    # xy_drift: {window name or "" (all times): {"bx","cx","by","cy","x0","z0","n"}}, in camera px
+    # per mm of stage X / Z.  Corrected = raw − bx·(X−x0) − cx·(Z−z0) (and likewise for y).
+    def _drift_windows(self):
+        out = []
+        for w in self.time_windows or []:
+            if w.get("name") in self.xy_drift and w.get("start") and w.get("end"):
+                try:
+                    t0 = datetime_to_matlab_datenum(datetime.fromisoformat(str(w["start"]).replace("T", " ")))
+                    t1 = datetime_to_matlab_datenum(datetime.fromisoformat(str(w["end"]).replace("T", " ")))
+                except ValueError:
+                    continue
+                out.append((t0, t1, self.xy_drift[w["name"]]))
+        return out
+
+    def _xy_adjusting(self):
+        return bool(getattr(self, "xy_drift", None)) and hasattr(self, "xy_adjust_cb") and self.xy_adjust_cb.isChecked()
+
+    def _correct_xy(self, xs, ys, stage_x, stage_z, times):
+        """Apply the drift model to arrays of raw camera positions (no stage position: left as is)."""
+        xs, ys = np.array(xs, float), np.array(ys, float)
+        coeffs = np.full(len(xs), -1, dtype=np.int64)
+        models = []
+        default = self.xy_drift.get("")
+        if default is not None:
+            models.append(default)
+            coeffs[:] = 0
+        for t0, t1, model in self._drift_windows():
+            models.append(model)
+            coeffs[(times >= t0) & (times < t1)] = len(models) - 1
+        for k, m in enumerate(models):
+            sel = (coeffs == k) & np.isfinite(stage_x) & np.isfinite(stage_z)
+            if sel.any():
+                dx, dz = stage_x[sel] - m["x0"], stage_z[sel] - m["z0"]
+                xs[sel] -= m["bx"] * dx + m["cx"] * dz
+                ys[sel] -= m["by"] * dx + m["cy"] * dz
+        return xs, ys
+
+    def _camera_xy(self, records):
+        xs = np.fromiter((r.image_x_px for r in records), float, len(records))
+        ys = np.fromiter((r.image_y_px for r in records), float, len(records))
+        if self._xy_adjusting() and len(records):
+            sx = np.fromiter((r.stage_x for r in records), float, len(records))
+            sz = np.fromiter((r.stage_y for r in records), float, len(records))
+            t = np.fromiter((r.time_matlab for r in records), float, len(records))
+            xs, ys = self._correct_xy(xs, ys, sx, sz, t)
+        return xs, ys
+
+    def estimate_xy_drift(self):
+        by_id = self.catalog._by_id if self.catalog else {}
+        chosen = [by_id[p] for p in self.selected_ids if p in by_id]
+        chosen = [r for r in chosen if math.isfinite(r.stage_x) and math.isfinite(r.stage_y)
+                  and math.isfinite(r.image_x_px) and math.isfinite(r.image_y_px)]
+        steps = {}
+        for r in chosen:
+            steps.setdefault((round(r.stage_x, 4), round(r.stage_y, 4)), []).append((r.image_x_px, r.image_y_px))
+        if len(steps) < 3:
+            QMessageBox.information(self, "Drift", "Select one particle's images over at least 3 stage positions "
+                                    f"first (the selection covers {len(steps)}).")
+            return
+        pos = np.array(list(steps), float)
+        img = np.array([np.median(np.array(v), axis=0) for v in steps.values()], float)
+        x0, z0 = float(np.median(pos[:, 0])), float(np.median(pos[:, 1]))
+        design = np.column_stack([np.ones(len(pos)), pos[:, 0] - x0, pos[:, 1] - z0])
+        coef_x = np.linalg.lstsq(design, img[:, 0], rcond=None)[0]
+        coef_y = np.linalg.lstsq(design, img[:, 1], rcond=None)[0]
+        model = {"bx": float(coef_x[1]), "cx": float(coef_x[2]), "by": float(coef_y[1]), "cy": float(coef_y[2]),
+                 "x0": x0, "z0": z0, "n": len(pos)}
+        rx = img[:, 0] - design @ coef_x
+        ry = img[:, 1] - design @ coef_y
+        after = float(np.sqrt(np.mean(rx ** 2 + ry ** 2)))
+        spread = float(np.sqrt(np.mean((img[:, 0] - img[:, 0].mean()) ** 2 + (img[:, 1] - img[:, 1].mean()) ** 2)))
+        # Store it for the time window the selected images fall in (else the active one, else all times).
+        middle = float(np.median([r.time_matlab for r in chosen]))
+        key = self.active_time_window or ""
+        for w in self.time_windows or []:
+            try:
+                t0 = datetime_to_matlab_datenum(datetime.fromisoformat(str(w["start"]).replace("T", " ")))
+                t1 = datetime_to_matlab_datenum(datetime.fromisoformat(str(w["end"]).replace("T", " ")))
+            except (KeyError, ValueError):
+                continue
+            if t0 <= middle < t1:
+                key = w["name"]
+                break
+        self.xy_drift[key] = model
+        self.xy_adjust_cb.setChecked(True)
+        self._update_drift_label()
+        self.save_project_if_open()
+        self._redraw_plots()
+        self._toast(f"Drift for {key or 'all times'} from {len(pos)} stage positions: the particle's camera "
+                    f"position spread {spread:.0f} px; after correction {after:.1f} px.", 12000)
+
+    def clear_xy_drift(self):
+        key = self.active_time_window or ""
+        if key in self.xy_drift:
+            del self.xy_drift[key]
+        elif not self.active_time_window:
+            self.xy_drift.clear()
+        self._update_drift_label()
+        self.save_project_if_open()
+        self._redraw_plots()
+
+    def _update_drift_label(self):
+        if not hasattr(self, "xy_drift_label"):
+            return
+        key = self.active_time_window or ""
+        m = self.xy_drift.get(key) or (self.xy_drift.get("") if key else None)
+        if m is None:
+            self.xy_drift_label.setText(f"no drift set ({len(self.xy_drift)} window(s) have one)"
+                                        if self.xy_drift else "no drift set")
+        else:
+            whose = key if key in self.xy_drift else "all times"
+            self.xy_drift_label.setText(f"{whose}: x {m['bx']:+.0f}/{m['cx']:+.0f}, y {m['by']:+.0f}/{m['cy']:+.0f}"
+                                        " px per mm X/Z")
+
     def _values(self, kind, records, metric=None):
         if kind == "camera":
-            xs = np.fromiter((r.image_x_px for r in records), float, len(records))
-            ys = np.fromiter((r.image_y_px for r in records), float, len(records))
+            xs, ys = self._camera_xy(records)
         else:
             xs = np.fromiter((self._plot_x(r) for r in records), float, len(records))
             ys = np.fromiter((self._metric_value(r, metric) for r in records), float, len(records))
@@ -4104,7 +4396,7 @@ class CalibrationWindow(QMainWindow):
         committed_ids = self._committed_cache
         committed = np.fromiter((r.particle_id in committed_ids for r in records), bool, len(records))
         good = np.isfinite(xs) & np.isfinite(ys)
-        colour_by = self.colour_by.currentData()
+        colour_by = self._effective_colour_by()
         mappable = None
         und = good & (status == "undecided") & ~selected
         acc = good & (status == "keep") & ~selected
@@ -4134,6 +4426,18 @@ class CalibrationWindow(QMainWindow):
             if acc.any():
                 ax.scatter(xs[acc], ys[acc], facecolors="none", edgecolors=STATUS_COLOUR["keep"], s=30,
                            linewidths=1.0, rasterized=True, zorder=3)
+        elif colour_by and colour_by.startswith("m:"):
+            metric = colour_by[2:]
+            values = np.fromiter((self._metric_value(r, metric) for r in records), float, len(records))
+            base = (und | acc) & np.isfinite(values)
+            if base.any():
+                low, high = np.nanpercentile(values[base], [2, 98])
+                if not high > low:
+                    low, high = float(np.nanmin(values[base])), float(np.nanmax(values[base]))
+                # No status rings on top: they would hide the colours (use Show to pick statuses).
+                mappable = ax.scatter(xs[base], ys[base], c=values[base], cmap="viridis", s=13, alpha=.85,
+                                      vmin=low, vmax=high if high > low else low + 1e-9,
+                                      linewidths=0, rasterized=True, zorder=3)
         elif colour_by == "label":
             if und.any():
                 ax.scatter(xs[und], ys[und], c=STATUS_COLOUR["undecided"], s=8, alpha=.4, linewidths=0,
@@ -4190,10 +4494,19 @@ class CalibrationWindow(QMainWindow):
                     or records[i].particle_id == self.current_id)
         return [i for i in indices if i in keep]
 
+    def _effective_colour_by(self):
+        """What the points are coloured by: the 'Colour by value' choice when ticked, else Colour."""
+        if getattr(self, "colour_value_cb", None) is not None and self.colour_value_cb.isChecked():
+            return "m:" + (self.colour_value.currentData() or "focus")
+        return self.colour_by.currentData()
+
     def _colourbar_label(self):
+        key = self._effective_colour_by() or ""
+        if key.startswith("m:"):
+            return dict(METRICS).get(key[2:], key[2:])
         return {"image_x": "Camera X [px]", "image_y": "Camera Y [px]", "illum": "Local illumination (ROI edge)",
                 "ref_x": "Batch's own Xbest",
-                "ref_z": "Batch's own Zbest"}.get(self.colour_by.currentData(), "")
+                "ref_z": "Batch's own Zbest"}.get(key, "")
 
     def _placeholder(self, ax, message):
         ax.text(.5, .5, message, transform=ax.transAxes, ha="center", va="center", color="#7b2a33",
@@ -4601,6 +4914,11 @@ class CalibrationWindow(QMainWindow):
             vis = np.asarray(visible_idx, dtype=np.int64)
             all_x, all_y = self.catalog.image_xy()
             xs, ys = all_x[vis], all_y[vis]
+            if self._xy_adjusting() and vis.size:
+                recs = self.catalog.records
+                sx = np.fromiter((recs[i].stage_x for i in vis), float, vis.size)
+                sz = np.fromiter((recs[i].stage_y for i in vis), float, vis.size)
+                xs, ys = self._correct_xy(xs, ys, sx, sz, self.catalog.times()[vis])
             visible = None
         else:
             visible = [records[i] for i in visible_idx]
@@ -6538,6 +6856,11 @@ class CalibrationWindow(QMainWindow):
         else:
             text = "Load data to detect the CPI type."
         self.cpi_detected.setText(text)
+        if hasattr(self, "instrument_toggle"):
+            chosen = self.cpi_type.currentData()
+            model = CPI_MODELS.get(chosen, "Other" if chosen == "other" else "model not set")
+            ident = self.cpi_id.text().strip()
+            self.instrument_toggle.setText("Instrument: " + model + (f" · {ident}" if ident else ""))
         self._update_window_title()
 
     def _update_window_title(self):
@@ -8238,6 +8561,7 @@ class CalibrationWindow(QMainWindow):
         self.extra_position_files = []
         self.merged_from = []
         self.time_windows = []
+        self.xy_drift = {}
         self.active_time_window = None
         if hasattr(self, "window_list"):
             self._refresh_time_windows()
@@ -8443,6 +8767,19 @@ class CalibrationWindow(QMainWindow):
             combo.blockSignals(False)
         colour = config.get("colour_by", "status")
         self.colour_by.setCurrentIndex(max(0, self.colour_by.findData("status" if colour == "workflow" else colour)))
+        self.colour_value.blockSignals(True)
+        self.colour_value.setCurrentIndex(max(0, self.colour_value.findData(config.get("colour_value", "focus"))))
+        self.colour_value.blockSignals(False)
+        self.colour_value_cb.blockSignals(True)
+        self.colour_value_cb.setChecked(bool(config.get("colour_value_on")))
+        self.colour_value_cb.blockSignals(False)
+        self.colour_value.setEnabled(self.colour_value_cb.isChecked())
+        self.colour_by.setEnabled(not self.colour_value_cb.isChecked())
+        self.xy_drift = {str(k): dict(v) for k, v in (config.get("xy_drift") or {}).items() if isinstance(v, dict)}
+        self.xy_adjust_cb.blockSignals(True)
+        self.xy_adjust_cb.setChecked(bool(config.get("xy_drift_on")) and bool(self.xy_drift))
+        self.xy_adjust_cb.blockSignals(False)
+        self._update_drift_label()
         shown = config.get("show_status")
         if isinstance(shown, dict):
             for status, box in self.show_status.items():
@@ -8561,6 +8898,7 @@ class CalibrationWindow(QMainWindow):
                   "view_scope": self.view_selector.currentData(),
                   "plot_x": self.position_metric.currentData(), "plot_y": self.plot_metric.currentData(),
                   "plot_y2": self.plot_metric2.currentData(), "colour_by": self.colour_by.currentData(),
+                  "colour_value_on": self.colour_value_cb.isChecked(), "colour_value": self.colour_value.currentData(),
                   "pick_scope": self.pick_scope.currentData(), "box_mode": self.box_mode,
                   "show_status": {s: b.isChecked() for s, b in self.show_status.items()},
                   "selection_only": self.selection_only_cb.isChecked(), "show_median": self.median_cb.isChecked(),
@@ -8575,7 +8913,9 @@ class CalibrationWindow(QMainWindow):
                   "position_series": self.position_series, "position_time_basis": self.position_time_basis,
                   "extra_position_files": [dict(e, path=relative(e["path"])) for e in self.extra_position_files],
                   "merged_from": list(getattr(self, "merged_from", []) or []),
-                  "time_windows": self.time_windows, "active_time_window": self.active_time_window}
+                  "time_windows": self.time_windows, "active_time_window": self.active_time_window,
+                  "xy_drift": self.xy_drift,
+                  "xy_drift_on": bool(getattr(self, "xy_adjust_cb", None) and self.xy_adjust_cb.isChecked())}
         return config
 
     def _export_committed_positions(self):
@@ -9422,6 +9762,79 @@ class CalibrationWindow(QMainWindow):
         if self in CalibrationWindow._windows:
             CalibrationWindow._windows.remove(self)
         event.accept()
+
+
+class FlowLayout(QLayout):
+    """Lays its widgets out left to right and wraps onto further rows when the window is narrow."""
+
+    def __init__(self, parent=None, spacing=4):
+        super().__init__(parent)
+        self._items = []
+        self.setSpacing(spacing)
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):                    # noqa: N802 - Qt API
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):                    # noqa: N802
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index):                    # noqa: N802
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self):              # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):                # noqa: N802
+        return True
+
+    def heightForWidth(self, width):            # noqa: N802
+        return self._arrange(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect):                # noqa: N802
+        super().setGeometry(rect)
+        self._arrange(rect, apply=True)
+
+    def sizeHint(self):                         # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self):                      # noqa: N802
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        return size + QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+
+    def _arrange(self, rect, apply):
+        margins = self.contentsMargins()
+        area = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
+        gap = self.spacing()
+        rows, row, x = [], [], area.x()
+        for item in self._items:
+            widget = item.widget()
+            if widget is not None and widget.isHidden():
+                continue
+            hint = item.sizeHint()
+            if row and x + hint.width() > area.right() + 1:
+                rows.append(row)
+                row, x = [], area.x()
+            row.append((item, hint))
+            x += hint.width() + gap
+        if row:
+            rows.append(row)
+        y = area.y()
+        for row in rows:
+            height = max(h.height() for _, h in row)
+            x = area.x()
+            for item, hint in row:
+                if apply:                        # centred vertically on the row
+                    item.setGeometry(QRect(QPoint(x, y + (height - hint.height()) // 2), hint))
+                x += hint.width() + gap
+            y += height + gap
+        return max(0, y - gap) - rect.y() + margins.bottom()
 
 
 class _PositionLookup:
