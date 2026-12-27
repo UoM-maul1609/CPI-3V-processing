@@ -34,6 +34,19 @@ except ImportError:  # imported as proc.imageStats
     from .interiorLight import interior_light_metrics, INTERIOR_FIELD_NAMES, MAT_FIELD_NAMES
 
 
+
+# 8-bit CPI frames: 255 is the camera's maximum. A particle with pixels there has a
+# clipped bright spot (usually a glint near best focus) and the CCD may bloom into the
+# neighbouring pixels, which makes the signed shadow come out too small.
+SATURATION_LEVEL = 255
+
+
+def saturated_pixels(image, level: float = SATURATION_LEVEL) -> int:
+    """Number of ROI pixels at the camera maximum (raw image, before any processing)."""
+    a = np.asarray(image)
+    return int(np.count_nonzero(a >= level)) if a.size else 0
+
+
 def _save_interior_metrics(dat, roi_index, image, background, boundary, options):
     """Record per-ROI optical-interior measurements without changing sizing.
 
@@ -160,6 +173,7 @@ def imageStats(ROI_N, BG, cpiv1, b_flag, position, desc, globalLock, options=Non
         "round": np.zeros((nroi, 1), dtype=float),
         "orientation": np.zeros((nroi, 1), dtype=float),
         "centroid": np.zeros((nroi, 2), dtype=float),
+        "sat_px": np.full((nroi, 1), np.nan),
     }
 
     # Optical-interior diagnostics use the SAME filled contour as the size estimate.
@@ -201,6 +215,7 @@ def imageStats(ROI_N, BG, cpiv1, b_flag, position, desc, globalLock, options=Non
         for roi_index in ind:
             image = ROI_N["IMAGE"][0, 0][0, roi_index]["IM"][0, 0]
             background = BG[0, roi_index]["BG"][0, 0]
+            dat["sat_px"][roi_index] = saturated_pixels(image)
 
             # int16 is sufficient for uint8 - uint8 and uses a quarter of the
             # memory of the platform-default int64 used previously.
@@ -442,6 +457,7 @@ def _image_stats_transmittance(ROI_N, BG, cpiv1, b_flag, position, desc, options
         "n_boundary": np.zeros((nroi, 1)), "edge_touch": np.zeros((nroi, 1)), "outline_radial": np.zeros((nroi, 1)),
         "cutoff_pct": nan(nroi, 1),
         "bg_source": np.zeros((nroi, 1)), "bg_dt_s": nan(nroi, 1),
+        "sat_px": nan(nroi, 1),
     }
     for name in INTERIOR_FIELD_NAMES:
         dat[MAT_FIELD_NAMES.get(name, name)] = nan(nroi, 1)
@@ -481,6 +497,7 @@ def _image_stats_transmittance(ROI_N, BG, cpiv1, b_flag, position, desc, options
             pbar.update(1)
             image = _unwrap(ROI_N["IMAGE"][0, 0][0, roi_index]["IM"])
             background = _unwrap(BG[0, roi_index]["BG"])
+            dat["sat_px"][roi_index, 0] = saturated_pixels(image)
             if image.shape != background.shape or min(image.shape) < 3:
                 continue
             image = image.astype(np.float64)
