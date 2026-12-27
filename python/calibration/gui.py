@@ -133,6 +133,7 @@ METRICS = (("focus", "Focus"), ("focus_norm", "Focus ÷ local illumination"), ("
            ("ratio_shadow_true_area", "Shadow diameter / true equivalent-area diameter"),
            ("ratio_deq", "Equivalent-area diameter / actual length"),
            ("cutoff", "Cut off by the ROI edge [% of outline]"),
+           ("sat_px", "Saturated pixels (255) in the ROI: glint / CCD blooming"),
            ("cpv_focus", "CPIview focus (processed with --cpiview)"),
            ("cpv_focus_sd", "CPIview focus spread round the boundary (SD)"),
            ("cpv_fwhm", "Edge width: FWHM of the gradient [px] (CPIview)"),
@@ -176,6 +177,10 @@ def _to_gray8(arr) -> Optional[QImage]:
     img = np.ascontiguousarray(np.clip(arr, 0, 255).astype(np.uint8))
     return QImage(img.data, img.shape[1], img.shape[0], img.strides[0],
                   QImage.Format_Grayscale8).copy()
+
+
+REJECT_REASONS = ["", "debris", "overlap", "clipped", "out of focus", "segmentation", "artefact", "saturated glint",
+                  "wrong type", "other"]
 
 
 class ParticleCanvas(FigureCanvasQTAgg):
@@ -1536,6 +1541,19 @@ class CalibrationWindow(QMainWindow):
                                    "accepted cluster again.")
         self.pick_scope.currentIndexChanged.connect(lambda _: self._update_hint())
         tools.addWidget(self.pick_scope)
+        tools.addSpacing(8)
+        tools.addWidget(QLabel("Reject reason"))
+        self.plot_reject_reason = QComboBox()
+        self.plot_reject_reason.setEditable(True)
+        self.plot_reject_reason.setInsertPolicy(QComboBox.NoInsert)
+        self.plot_reject_reason.addItems(REJECT_REASONS)
+        self.plot_reject_reason.lineEdit().setPlaceholderText("none (box on … plot)")
+        self.plot_reject_reason.setToolTip(
+            "Reason saved with particles rejected on the plots: the Reject box, and R / Reject on a selection. "
+            "Blank: they are saved as 'box on <plot>' or 'graphical selection', as before. "
+            "The Particle tab's own Reject reason is still used for one particle at a time.")
+        self.plot_reject_reason.currentTextChanged.connect(lambda _t: self._update_hint())
+        tools.addWidget(self.plot_reject_reason)
         tools.addStretch(1)
         tools.addWidget(self._button("⤢ Fit view", self.reset_plot_zoom, None, "Reset zoom on all plots"))
         layout.addLayout(tools)
@@ -1871,8 +1889,7 @@ class CalibrationWindow(QMainWindow):
         reason_row = QHBoxLayout()
         reason_row.addWidget(QLabel("Reject reason"))
         self.reject_reason = QComboBox()
-        self.reject_reason.addItems(["", "debris", "overlap", "clipped", "out of focus", "segmentation", "artefact",
-                                     "wrong type", "other"])
+        self.reject_reason.addItems(REJECT_REASONS)
         reason_row.addWidget(self.reject_reason, 1)
         col.addLayout(reason_row)
         col.addWidget(self.undecided_button)
@@ -3489,6 +3506,18 @@ class CalibrationWindow(QMainWindow):
             widget.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
             widget.setCalendarPopup(True)
             widget.setDateTime(QDateTime.currentDateTime())
+        self.reason_filter = QComboBox()
+        self.reason_filter.setEditable(True)
+        self.reason_filter.setInsertPolicy(QComboBox.NoInsert)
+        self.reason_filter.setToolTip("Show only particles rejected with this reason (e.g. saturated glint), "
+                                      "to look at them again. Blank = no reason filter. Tick Show ✕ Rejected.")
+        self.reason_filter.addItem("")
+        self.reason_filter.lineEdit().setPlaceholderText("any (no filter)")
+        self.reason_filter.activated.connect(lambda _i: self.apply_filters())
+        self.reason_filter.lineEdit().returnPressed.connect(self.apply_filters)
+        filter_layout.addWidget(QLabel("Reject reason"), row, 0)
+        filter_layout.addWidget(self.reason_filter, row, 1, 1, 2)
+        row += 1
         self.time_filter_checkbox = QCheckBox("Time window")
         filter_layout.addWidget(self.time_filter_checkbox, row, 0, 1, 3)
         row += 1
@@ -4137,6 +4166,8 @@ class CalibrationWindow(QMainWindow):
                     else float("nan"))
         if metric == "cutoff":
             return record.cutoff_pct
+        if metric == "sat_px":
+            return float(record.sat_px) if record.sat_px >= 0 else float("nan")
         if metric.startswith("cpv_"):
             if metric == "cpv_focus":
                 return record.cpv_focus
@@ -4953,6 +4984,11 @@ class CalibrationWindow(QMainWindow):
             self.set_plot_tool("select")
         self._update_hint()
 
+    def _plot_reason(self):
+        """Reject reason chosen next to the box buttons ('' = none chosen)."""
+        combo = getattr(self, "plot_reject_reason", None)
+        return combo.currentText().strip() if combo is not None else ""
+
     def _effective_box_mode(self, modifiers):
         if modifiers & Qt.ShiftModifier:
             return "add"
@@ -4972,7 +5008,8 @@ class CalibrationWindow(QMainWindow):
                     "remove": "<b>Drag</b> round particles to drop them from the selection.",
                     "keep": "<b>Drag</b> a box: only selected particles inside it stay selected.",
                     "reject": "<b>Drag</b> round outliers to flag them <b style='color:#e03b3b'>rejected</b> "
-                              "(only selected ones, if there is a selection)."}[self.box_mode]
+                              "(only selected ones, if there is a selection)"
+                              + (f", reason <b>{self._plot_reason()}</b>." if self._plot_reason() else ".")}[self.box_mode]
             text += ("  &nbsp;<span style='color:#516579'>Shift = add · Ctrl/⌘ = remove · Alt/⌥ = keep only · "
                      "click a dot = inspect · double-click = open · wheel = zoom · "
                      "K/R/U = accept/reject/unflag selection · Esc = clear</span>")
@@ -5128,13 +5165,14 @@ class CalibrationWindow(QMainWindow):
                 self.statusBar().showMessage("Reject box: nothing to reject inside the box", 6000)
                 return
             self._push_undo(f"Reject {len(to_reject)} in box", status_ids=to_reject, sets=True)
-            self._set_flags(to_reject, "reject", reason=f"box on {where}")
+            self._set_flags(to_reject, "reject", reason=self._plot_reason() or f"box on {where}")
             self.selected_ids = new
             self.regions.append(region)
             self.autosave()
             self.save_project_if_open()
             self._after_change()
-            self._toast(f"✕ Rejected {len(to_reject):,} particles inside the box on the {where}. "
+            why = f" as '{self._plot_reason()}'" if self._plot_reason() else ""
+            self._toast(f"✕ Rejected {len(to_reject):,} particles inside the box on the {where}{why}. "
                         "They are red now. Ctrl+Z undoes.")
             return
         if new == self.selected_ids:
@@ -5895,10 +5933,11 @@ class CalibrationWindow(QMainWindow):
 
     def _reject_selection_impl(self):
         n = self._flag_ids(self.selected_ids, "reject", f"Reject {len(self.selected_ids):,}",
-                           clear_selection=True, reason="graphical selection")
+                           clear_selection=True, reason=self._plot_reason() or "graphical selection")
         if n:
             self._after_change()
-            self._toast(f"✕ Rejected {n:,} particles — now red and saved. Ctrl+Z undoes.")
+            why = f" as '{self._plot_reason()}'" if self._plot_reason() else ""
+            self._toast(f"✕ Rejected {n:,} particles{why} — now red and saved. Ctrl+Z undoes.")
 
     def unflag_selection(self):
         with self._bulk():
@@ -8919,6 +8958,7 @@ class CalibrationWindow(QMainWindow):
         self._restore_date(self.time_low, config.get("time_low", ""))
         self._restore_date(self.time_high, config.get("time_high", ""))
         self.time_filter_checkbox.setChecked(config.get("use_time_filter", False))
+        self._fill_reason_filter(config.get("reason_filter", ""))
         self.image_mode.setCurrentIndex(max(0, self.image_mode.findData(config.get("image_mode", "crop"))))
         scope = {"filtered": "auto", "working": "selection"}.get(config.get("view_scope", "auto"),
                                                                   config.get("view_scope", "auto"))
@@ -8931,6 +8971,7 @@ class CalibrationWindow(QMainWindow):
             combo.blockSignals(True)
             combo.setCurrentIndex(max(0, combo.findData(config.get(key, default))))
             combo.blockSignals(False)
+        self.plot_reject_reason.setEditText(config.get("plot_reject_reason", ""))
         colour = config.get("colour_by", "status")
         self.colour_by.setCurrentIndex(max(0, self.colour_by.findData("status" if colour == "workflow" else colour)))
         self.colour_value.blockSignals(True)
@@ -9055,6 +9096,7 @@ class CalibrationWindow(QMainWindow):
                   "filters": {key: [pair[0].text(), pair[1].text()] for key, pair in self.filter_fields.items()},
                   "time_low": self._date_text(self.time_low), "time_high": self._date_text(self.time_high),
                   "use_time_filter": self.time_filter_checkbox.isChecked(), "image_mode": self.image_mode.currentData(),
+                  "reason_filter": self.reason_filter.currentText().strip(),
                   "selected_ids": sorted(self.selected_ids) if raw else compact_ids(self.selected_ids),
                   "named_sets": ({n: dict(e, particle_ids=list(e.get("particle_ids", ())))
                                   for n, e in self.saved_sets.items()} if raw
@@ -9071,6 +9113,7 @@ class CalibrationWindow(QMainWindow):
                   "plot_y2": self.plot_metric2.currentData(), "colour_by": self.colour_by.currentData(),
                   "colour_value_on": self.colour_value_cb.isChecked(), "colour_value": self.colour_value.currentData(),
                   "pick_scope": self.pick_scope.currentData(), "box_mode": self.box_mode,
+                  "plot_reject_reason": self._plot_reason(),
                   "show_status": {s: b.isChecked() for s, b in self.show_status.items()},
                   "selection_only": self.selection_only_cb.isChecked(), "show_median": self.median_cb.isChecked(),
                   "plane_normal_deg": self.plane_normal.value(),
@@ -9121,7 +9164,7 @@ class CalibrationWindow(QMainWindow):
         "contrast_area_px", "contrast_level_T",
         "acq_IThreshold", "acq_ROIMinSize", "acq_peak_difference",
         "acq_qualified_pixels", "acq_largest_component_px",
-        "cpv_focus", "cpv_focus_sd", "cpv_fwhm_px", "cpv_distinct", "cpv_cutoff_pct", "cutoff_pct")
+        "cpv_focus", "cpv_focus_sd", "cpv_fwhm_px", "cpv_distinct", "cpv_cutoff_pct", "cutoff_pct", "sat_px")
 
     def _export_particle_positions(self):
         """One row per ACCEPTED particle with the saved reference it actually uses.
@@ -9172,7 +9215,7 @@ class CalibrationWindow(QMainWindow):
                        acq_largest_component_px=r.acq_largest_component_px,
                        cpv_focus=r.cpv_focus, cpv_focus_sd=r.cpv_focus_sd,
                        cpv_fwhm_px=r.cpv_fwhm_px, cpv_distinct=r.cpv_distinct, cpv_cutoff_pct=r.cpv_cutoff_pct,
-                       cutoff_pct=r.cutoff_pct)
+                       cutoff_pct=r.cutoff_pct, sat_px=(r.sat_px if r.sat_px >= 0 else ""))
             if ref is not None and math.isfinite(r.stage_x) and math.isfinite(r.stage_y):
                 row.update(x_best=ref["x_best"], z_best=ref["z_best"],
                            x_minus_xbest=r.stage_x - ref["x_best"], z_minus_zbest=r.stage_y - ref["z_best"],
@@ -9838,6 +9881,7 @@ class CalibrationWindow(QMainWindow):
     def fill_filter_ranges(self):
         if not self.catalog or not self.catalog.records:
             return
+        self._fill_reason_filter()
         for key, pair in self.filter_fields.items():
             values = []
             for r in self.catalog.records:
@@ -9871,7 +9915,8 @@ class CalibrationWindow(QMainWindow):
                 time_max=self._read_time(self.time_high) if self.time_filter_checkbox.isChecked() else None,
                 ratio_min=values["ratio_min"], ratio_max=values["ratio_max"],
                 illum_min=values["illum_min"], illum_max=values["illum_max"],
-                cutoff_min=values["cutoff_min"], cutoff_max=values["cutoff_max"])
+                cutoff_min=values["cutoff_min"], cutoff_max=values["cutoff_max"],
+                reject_reason=self.reason_filter.currentText().strip() or None)
         except ValueError as exc:
             QMessageBox.warning(self, "Filters", str(exc))
             return
@@ -9901,7 +9946,21 @@ class CalibrationWindow(QMainWindow):
             self.save_indicator.setText(f"Flags file: {self.selection_file.name}")
             self.save_indicator.setToolTip(str(self.selection_file))
 
+    def _fill_reason_filter(self, current=None):
+        """Reasons offered: those in this project's flags, then the standard list."""
+        if current is None:
+            current = self.reason_filter.currentText().strip()
+        used = self.catalog.reject_reasons() if self.catalog and self.catalog.records else []
+        standard = [self.reject_reason.itemText(i) for i in range(self.reject_reason.count())]
+        items = [""] + list(dict.fromkeys([r for r in used + standard if r]))
+        self.reason_filter.blockSignals(True)
+        self.reason_filter.clear()
+        self.reason_filter.addItems(items)
+        self.reason_filter.setEditText(current or "")
+        self.reason_filter.blockSignals(False)
+
     def clear_filters(self) -> None:
+        self.reason_filter.setEditText("")
         for low, high in self.filter_fields.values():
             low.clear()
             high.clear()

@@ -193,6 +193,7 @@ class ParticleRecord:
     cpv_distinct: float = float("nan")      # fraction of boundary pixels with a strong gradient
     cpv_cutoff_pct: float = float("nan")    # % of boundary pixels on the ROI edge
     cutoff_pct: float = float("nan")        # % of this processing's particle outline on the ROI edge (NaN: unknown)
+    sat_px: int = -1                        # ROI pixels at the camera maximum (255): clipped glint / CCD blooming; -1 = not processed
 
     def __setattr__(self, name, value):
         object.__setattr__(self, name, value)
@@ -241,6 +242,7 @@ class FilterSpec:
     illum_max: Optional[float] = None
     cutoff_min: Optional[float] = None      # % of the outline on the ROI edge; unknown (NaN) always passes
     cutoff_max: Optional[float] = None
+    reject_reason: Optional[str] = None     # only rejected particles with exactly this reason (None: no filter)
 
     def matches(self, record: ParticleRecord) -> bool:
         checks = (
@@ -267,6 +269,8 @@ class FilterSpec:
             if not math.isfinite(ratio) or (self.ratio_min is not None and ratio < self.ratio_min) or (self.ratio_max is not None and ratio > self.ratio_max):
                 return False
         if self.status and self.status != "all" and record.status != self.status:
+            return False
+        if self.reject_reason and not (record.status == "reject" and record.reject_reason == self.reject_reason):
             return False
         return True
 
@@ -562,6 +566,7 @@ def scan_processed_file(filename: os.PathLike, root: Optional[os.PathLike] = Non
             "interior_enclosed_bright_fraction", "interior_mean_T",
             "interior_effective_deficit", "interior_pixel_count")}
     cutoffs = _vector(dat.get("cutoff_pct"), n)
+    saturated = _vector(dat.get("sat_px"), n, default=-1)
     cpv = {k: _vector(dat.get(k), n) for k in ("cpv_focus", "cpv_focus_sd", "cpv_fwhm_px", "cpv_distinct",
                                                "cpv_cutoff_pct")}
     processing = processing_label(dat.get("proc_options"))
@@ -600,6 +605,7 @@ def scan_processed_file(filename: os.PathLike, root: Optional[os.PathLike] = Non
                 cpv_cutoff_pct=float(cpv["cpv_cutoff_pct"][i]),
                 cutoff_pct=float(cutoffs[i]) if math.isfinite(cutoffs[i]) else float(cpv["cpv_cutoff_pct"][i]),
                 edge_touch=int(edge_touch[i]) if np.isfinite(edge_touch[i]) else -1,
+                sat_px=int(saturated[i]) if np.isfinite(saturated[i]) else -1,
                 processing=processing,
                 pixel_um=pixel_um,
             )
@@ -1075,7 +1081,26 @@ class ParticleCatalog:
             keep &= ok
         if spec.status and spec.status != "all":
             keep &= self.flag_arrays()[0] == STATUS_CODES[spec.status]
+        if spec.reject_reason:
+            keep &= (self.flag_arrays()[0] == STATUS_CODES["reject"]) & (self.reason_array() == spec.reject_reason)
         return np.flatnonzero(keep).tolist()
+
+    def reason_array(self) -> np.ndarray:
+        """Reject reason of every record (object array of str), cached until the flags change."""
+        key = (self._records_key(), getattr(self, "_flags_version", 0))
+        cached = self.__dict__.get("_reason_cache")
+        if cached is None or cached[0] != key:
+            values = np.empty(len(self.records), dtype=object)
+            values[:] = [r.reject_reason or "" for r in self.records]
+            cached = (key, values)
+            self._reason_cache = cached
+        return cached[1]
+
+    def reject_reasons(self) -> List[str]:
+        """The reject reasons in use, most common first."""
+        codes, reasons = self.flag_arrays()[0], self.reason_array()
+        values, counts = np.unique(reasons[(codes == STATUS_CODES["reject"]) & (reasons != "")].astype(str), return_counts=True)
+        return [str(v) for v in values[np.argsort(-counts, kind="stable")]]
 
     def key_index(self) -> Dict[tuple, List[ParticleRecord]]:
         # The keys come from ROI time and position, which never change once loaded, so the

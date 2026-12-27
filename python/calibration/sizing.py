@@ -129,6 +129,7 @@ class CalibrationTable:
     edge_deq: np.ndarray = None      # independent saved contour equivalent-area diameters for like-for-like comparisons
     edge_length: np.ndarray = None   # independent saved maximum Feret lengths
     shadow_ratio: np.ndarray = None # signed shadow / CPI area-equivalent diameter
+    sat_px: np.ndarray = None       # ROI pixels at the camera maximum (NaN: not processed for it)
 
     def __len__(self):
         return len(self.length)
@@ -178,7 +179,8 @@ class CalibrationTable:
                    roundness=col("roundness"),
                    edge_deq=col("deq_um", "deq"), edge_length=col("length_um", "len"),
                    shadow_ratio=np.divide(col("shadow_deq_um", "shadow_deq"), col("deq_um", "deq"),
-                       out=np.full(len(rows), np.nan), where=col("deq_um", "deq") > 0))
+                       out=np.full(len(rows), np.nan), where=col("deq_um", "deq") > 0),
+                   sat_px=col("sat_px"))
 
     @staticmethod
     def _groups(rows):
@@ -367,7 +369,23 @@ def _usable(table: CalibrationTable, illum_min: Optional[float]) -> np.ndarray:
         ok &= np.isfinite(table.illum) & (table.illum >= illum_min)
     if table.edge_touch is not None and len(table.edge_touch) == len(ok):
         ok &= ~(table.edge_touch == 1)          # cut off by the ROI border: size is only a lower limit
+    ok &= ~_saturated_shadow(table)             # clipped glint / CCD blooming: the signed shadow is too small
     return ok
+
+
+SHADOW_SIZE_MEASURES = ("shadow_deq", "area_corrected_shadow")
+
+
+def _saturated_shadow(table: CalibrationTable) -> np.ndarray:
+    """Particles whose shadow-based size can't be trusted: pixels at the camera maximum.
+
+    Only for shadow size measures; edge sizes of these particles are still used.
+    Particles processed before the count existed (NaN) are kept."""
+    n = len(table.length)
+    if table.size_measure not in SHADOW_SIZE_MEASURES or table.sat_px is None or len(table.sat_px) != n:
+        return np.zeros(n, dtype=bool)
+    with np.errstate(invalid="ignore"):
+        return np.isfinite(table.sat_px) & (table.sat_px > 0)
 
 
 def _scatter_fit(residual, x):
@@ -958,6 +976,8 @@ def fit_model(table: CalibrationTable, illum_min: Optional[float] = None, fit_of
             "n_particles": int(len(L)), "true_sizes_um": [float(v) for v in sizes],
             "processing": sorted({str(v) for v in t.processing if v}) if t.processing is not None else [],
             "excluded_edge_touch": int(np.sum(table.edge_touch == 1)) if table.edge_touch is not None else 0,
+        "excluded_saturated": int(np.sum(_saturated_shadow(table))),
+            "excluded_saturated": int(np.sum(_saturated_shadow(table))),
             "illum_min": illum_min, "focus_cost": float(fres.cost),
             "size_cost": float(opt.cost if opt is not None else np.sum(resid**2)/2),
             "ratio_at_focus_measured": float(np.median(Lapp[near] / L[near])) if near.any() else None,
@@ -1033,6 +1053,7 @@ def fit_model(table: CalibrationTable, illum_min: Optional[float] = None, fit_of
         "n_particles": int(len(L)), "true_sizes_um": [float(s) for s in sizes],
         "processing": processing or ["legacy (unrecorded)"],
         "excluded_edge_touch": int(np.sum(table.edge_touch == 1)) if table.edge_touch is not None else 0,
+        "excluded_saturated": int(np.sum(_saturated_shadow(table))),
         "illum_min": illum_min, "focus_cost": float(fres.cost), "size_cost": float(sres.cost),
         "ratio_at_focus_measured": float(np.median(Lapp[near] / L[near])) if near.any() else None,
         "length_at_focus_um": {f"{s:g}": float(model.mean_length(s, model.size_d0_mm)) for s in sizes},
@@ -1361,7 +1382,9 @@ def format_report(model: SizingModel, validation: Optional[dict] = None, trackin
              f"focus: {FOCUS_MEASURES.get(getattr(model, 'focus_measure', 'focus'), {}).get('label', 'focus')}",
              f"Processing: {', '.join(fs.get('processing', ['?']))}"
              + (f"   ({fs['excluded_edge_touch']} particles cut off by the ROI border left out)"
-                if fs.get("excluded_edge_touch") else "")]
+                if fs.get("excluded_edge_touch") else "")
+             + (f"   ({fs['excluded_saturated']} particles with saturated pixels left out of the shadow fit)"
+                if fs.get("excluded_saturated") else "")]
     if model.inputs:
         lines.append(f"From {len(model.inputs)} project(s):")
         for item in model.inputs:
